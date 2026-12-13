@@ -2,7 +2,6 @@ package com.naokits.novastream;
 
 import android.net.Uri;
 
-import androidx.annotation.Nullable;
 import androidx.media3.common.C;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.util.UnstableApi;
@@ -126,7 +125,7 @@ final class LiveTuning {
         }
 
         private final DataSource upstream;
-        @Nullable private DataSpec dataSpec;
+        private DataSpec dataSpec;  // null tant que rien n'est ouvert
         private boolean endless;
         private long bytesRead;
 
@@ -163,7 +162,6 @@ final class LiveTuning {
             return read;
         }
 
-        @Nullable
         @Override
         public Uri getUri() {
             return upstream.getUri();
