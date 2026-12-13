@@ -1,4 +1,4 @@
-# NovaStream TV
+# NaoStream TV
 
 Version **Android** de NovaStream, l'appli IPTV Xtream Codes. Un seul APK pour :
 

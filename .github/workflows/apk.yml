@@ -45,7 +45,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v1.0.${{ github.run_number }}
-          name: NovaStream TV 1.0.${{ github.run_number }}
+          name: NaoStream TV 1.0.${{ github.run_number }}
           body: "APK Android TV / Google TV / Fire TV. Installation : voir le README."
           files: NovaStream-TV.apk
           make_latest: true

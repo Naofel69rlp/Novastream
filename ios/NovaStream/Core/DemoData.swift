@@ -54,7 +54,7 @@ enum DemoData {
 
     static func movieDetail(for item: MediaItem) -> MovieDetail {
         MovieDetail(
-            plot: "Un film de démonstration pour essayer le lecteur de NovaStream sur iPhone.",
+            plot: "Un film de démonstration pour essayer le lecteur de NaoStream sur iPhone.",
             cast: "Distribution Fictive", director: "Réalisation Fictive", genre: "Science-fiction",
             duration: "01:52:00", year: item.year, rating: item.rating, containerExtension: "m3u8"
         )

@@ -20,7 +20,7 @@
         android:largeHeap="true"
         android:banner="@drawable/banner"
         android:icon="@mipmap/ic_launcher"
-        android:label="NovaStream"
+        android:label="NaoStream"
         android:supportsRtl="false"
         android:theme="@style/NovaTheme"
         android:usesCleartextTraffic="true">

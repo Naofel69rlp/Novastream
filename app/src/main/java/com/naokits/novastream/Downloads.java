@@ -27,7 +27,7 @@ final class Downloads {
         try {
             JSONObject o = new JSONObject(json);
             String url = o.getString("url");
-            String title = o.optString("title", "NovaStream");
+            String title = o.optString("title", "NaoStream");
             String ext = o.optString("ext", "mp4").replaceAll("[^A-Za-z0-9]", "");
             if (ext.isEmpty()) ext = "mp4";
             File dir = ctx.getExternalFilesDir(Environment.DIRECTORY_MOVIES);
@@ -37,7 +37,7 @@ final class Downloads {
             String name = safeName(title) + "-" + System.currentTimeMillis() + "." + ext;
             DownloadManager.Request r = new DownloadManager.Request(Uri.parse(url))
                     .setTitle(title)
-                    .setDescription("NovaStream")
+                    .setDescription("NaoStream")
                     .addRequestHeader("User-Agent", UserAgents.current(ctx))
                     .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
                     .setAllowedOverMetered(true)

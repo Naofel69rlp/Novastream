@@ -57,7 +57,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ios
-          name: NovaStream iPhone
+          name: NaoStream iPhone
           body: "Appli iPhone non signée. Installation avec Sideloadly : voir ios/README.md."
           files: ios/NovaStream-iOS.ipa
           make_latest: false

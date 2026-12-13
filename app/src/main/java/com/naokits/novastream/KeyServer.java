@@ -108,12 +108,12 @@ final class KeyServer {
             }
         }
         String html = "<!doctype html><html lang=fr><head><meta charset=utf-8>"
-                + "<meta name=viewport content='width=device-width,initial-scale=1'><title>NovaStream</title>"
+                + "<meta name=viewport content='width=device-width,initial-scale=1'><title>NaoStream</title>"
                 + "<style>body{font-family:system-ui,sans-serif;background:#09090b;color:#fff;padding:24px;max-width:520px;margin:auto}"
                 + "input,button{width:100%;box-sizing:border-box;font-size:17px;padding:14px;border-radius:12px;border:1px solid #333;margin-top:12px}"
                 + "input{background:#16161f;color:#fff}button{background:#3b82f6;color:#fff;border:0;font-weight:700}"
                 + "p{color:#a1a1aa;line-height:1.5}.m{color:#fff;font-weight:700}</style></head><body>"
-                + "<h2>NovaStream · Sous-titres français (IA)</h2>"
+                + "<h2>NaoStream · Sous-titres français (IA)</h2>"
                 + (message != null ? "<p class=m>" + message + "</p>" : "")
                 + "<p>Collez votre clé OpenAI (elle commence par « sk- »). Elle est envoyée directement à la TV, sur votre Wi-Fi.</p>"
                 + "<form method=post><input name=key placeholder='sk-…' autocomplete=off autocapitalize=off>"

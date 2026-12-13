@@ -183,6 +183,18 @@ button.setting:focus { outline: none; border-color: var(--accent-light); backgro
   color: var(--muted); font-size: 2rem; }
 .fav-btn.on { color: var(--cinema); }
 .fav-btn:focus { outline: none; background: var(--active); border-color: var(--accent-light); }
+/* Catégories de chaînes en favori */
+.cat-wrap { display: flex; gap: 0.3rem; align-items: center; flex: none; }
+.cat-wrap .cat { flex: 1; min-width: 0; }
+.cat-fav { width: 3.6rem; height: 3.6rem; font-size: 1.7rem; }
+.col-head .cat-head-fav { display: none; }
+.cat-grid { grid-template-columns: repeat(auto-fill, minmax(18rem, 1fr)); }
+.tile.cat-tile { height: auto; min-height: 10rem; gap: 0.5rem; }
+.cat-grid .cat-tile { width: auto; }
+.cat-tile-icon { color: var(--accent-light); display: flex; }
+.cat-tile-icon svg { width: 2.4rem; height: 2.4rem; }
+.cat-tile .name { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.cat-tile .count { font-size: 1.1rem; }
 
 /* ================================================================
    Téléphones et tablettes en portrait (interface tactile)
@@ -239,6 +251,13 @@ button.setting:focus { outline: none; border-color: var(--accent-light); backgro
   .touch .cats { width: auto; flex-direction: row; overflow-x: auto; gap: 0.8rem; margin: 0 -1.6rem; padding: 0 1.6rem 0.4rem; }
   .touch .cats::-webkit-scrollbar { display: none; }
   .touch .cats .col-head { display: none; }
+  .touch .cat-wrap { display: contents; }
+  .touch .cat-wrap .cat { flex: none; min-width: auto; }
+  .touch .cats .cat-fav { display: none; }
+  .touch .cat.fav-cat::before { content: "♥ "; color: var(--cinema); }
+  .touch .cat.fav-cat.current::before { color: #e50914; }
+  .touch .col-head .cat-head-fav { display: inline-flex; align-items: center; justify-content: center; width: 3.6rem; height: 3.6rem; font-size: 1.8rem; margin: -1rem 0 -1rem auto; }
+  .touch .cat-grid { grid-template-columns: repeat(auto-fill, minmax(14rem, 1fr)); }
   .touch .cat { border-radius: 99rem; background: var(--card); border: 1px solid var(--border); padding: 0.8rem 1.4rem; font-size: 1.3rem; }
   .touch .cat.current { background: #fff; color: #000; border-color: #fff; font-weight: 700; }
   .touch .catalog-body { overflow: visible; padding: 0; }

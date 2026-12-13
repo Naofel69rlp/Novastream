@@ -446,6 +446,7 @@
     fresh: {},     // listes déjà rechargées depuis le serveur pendant cette session
     session: 0,
     favorites: store.get("favorites", []),
+    favCats: store.get("favCats", []),  // catégories de chaînes favorites : { id, name }
     liveFormat: store.get("liveFormat", "ts"),
     stack: [],     // pile de navigation : { name, params, focus, el (écran gardé) }
     root: "home",
@@ -562,6 +563,52 @@
     }
     store.set("favorites", S.favorites);
     S.version++;
+  }
+
+  // Catégories de chaînes en favori (ex. « AS Thaïlande », « Europe France divertissement »).
+  function isFavCat(id) {
+    return S.favCats.some(function (c) { return c.id === id; });
+  }
+
+  function toggleFavCat(cat) {
+    if (isFavCat(cat.id)) {
+      S.favCats = S.favCats.filter(function (c) { return c.id !== cat.id; });
+      toast("Catégorie retirée des favoris");
+    } else {
+      S.favCats.unshift({ id: cat.id, name: cat.name });
+      toast("Catégorie ajoutée aux favoris");
+    }
+    store.set("favCats", S.favCats);
+    S.version++;
+  }
+
+  // Ouvre « En direct » directement sur une catégorie, sélection sur sa première chaîne.
+  function openLiveCategory(id) {
+    S.root = "live";
+    S.stack = [{ name: "live", params: { cat: id, jump: true }, focus: "cat-" + id }];
+    lastContentFocus = null;
+    render();
+  }
+
+  function favCatTile(cat, prefix, count) {
+    return h("button", { class: "tile cat-tile f", "data-key": (prefix || "") + "fcat-" + cat.id,
+      onclick: function () { openLiveCategory(cat.id); } },
+      h("span", { class: "cat-tile-icon" }, icon("live")),
+      h("div", { class: "name", text: cat.name }),
+      count != null ? h("div", { class: "muted count", text: count + (count > 1 ? " chaînes" : " chaîne") }) : null);
+  }
+
+  // Nombre de chaînes par catégorie, rempli dès que le catalogue du direct est prêt.
+  function fillCatCounts(container) {
+    catalog("live").then(function (c) {
+      Array.prototype.forEach.call(container.querySelectorAll(".cat-tile"), function (t) {
+        var id = t.getAttribute("data-key").replace(/^.*fcat-/, "");
+        var n = inCategory(c, id).length;
+        var el = t.querySelector(".count");
+        if (!el) { el = h("div", { class: "muted count" }); t.appendChild(el); }
+        el.textContent = n + (n > 1 ? " chaînes" : " chaîne");
+      });
+    }, function () {});
   }
 
   // ---------------------------------------------------------------- Lecture
@@ -948,6 +995,11 @@
       if (!wrap || !wrap.classList.contains("channel-wrap")) return null;
       return wrap.querySelector(cur.classList.contains("channel") ? ".channel" : ".fav-btn");
     }
+    if (parent.classList.contains("cat-wrap") && (dir === "up" || dir === "down")) {
+      var cw = dir === "up" ? parent.previousElementSibling : parent.nextElementSibling;
+      if (!cw || !cw.classList.contains("cat-wrap")) return null;
+      return cw.querySelector(cur.classList.contains("cat") ? ".cat" : ".fav-btn");
+    }
     return null;
   }
 
@@ -1211,7 +1263,7 @@
     });
     var u = S.user || {};
     return h("nav", { class: "nav" },
-      h("div", { class: "logo display" }, h("img", { src: "mark.png", alt: "" }), "NovaStream"),
+      h("div", { class: "logo display" }, h("img", { src: "mark.png", alt: "" }), "NaoStream"),
       items,
       h("div", { class: "nav-spacer" }),
       h("div", { class: "account" },
@@ -1339,7 +1391,7 @@
       enterHooks.login = doLogin;
 
       return h("div", { class: "login" }, h("div", { class: "login-card" },
-        h("div", { class: "logo display" }, h("img", { src: "mark.png", alt: "" }), "NovaStream"),
+        h("div", { class: "logo display" }, h("img", { src: "mark.png", alt: "" }), "NaoStream"),
         h("div", { class: "eyebrow", text: "Connexion" }),
         h("h1", { class: "display", text: "Votre abonnement IPTV" }),
         h("p", { class: "muted", text: "Entrez les identifiants Xtream Codes fournis par votre fournisseur." }),
@@ -1355,7 +1407,7 @@
     home: function () {
       var page = h("div");
       var hero = h("div", { class: "hero" }, h("div", null,
-        h("div", { class: "eyebrow", text: "NovaStream" }),
+        h("div", { class: "eyebrow", text: "NaoStream" }),
         h("h1", { class: "display", text: "Votre prochaine histoire commence ici." }),
         h("p", { text: "Le direct, les films et les séries de votre abonnement, réunis dans une seule expérience." }),
         h("div", { class: "actions" },
@@ -1371,6 +1423,11 @@
         rows.appendChild(section("Ma liste", S.favorites.slice(0, 20).map(function (f) {
           return f.kind === "live" ? channelTile(S.favorites.filter(isLive), S.favorites.filter(isLive).indexOf(f), "fav-") : posterCard(f, "fav-" + f.kind + "-" + f.id);
         })));
+      }
+      if (S.favCats.length) {
+        var favCatsRow = section("Catégories favorites", S.favCats.map(function (cat) { return favCatTile(cat, "home-"); }));
+        rows.appendChild(favCatsRow);
+        fillCatCounts(favCatsRow);
       }
       var liveBox = h("div"), moviesBox = h("div"), seriesBox = h("div");
       append(rows, [liveBox, moviesBox, seriesBox]);
@@ -1399,30 +1456,72 @@
       var body = h("div");
       page.appendChild(body);
       fill(body, catalog("live"), function (c) {
-        var current = params.cat || "all";
+        var byId = {};
+        c.cats.forEach(function (cat) { byId[cat.id] = cat; });
+        var current = params.cat && (params.cat === "all" || byId[params.cat]) ? params.cat : "all";
         var channelsCol = h("div", { class: "col list" });
-        var cats = [{ id: "all", name: "Toutes les chaînes" }].concat(c.cats);
+        // Les catégories favorites passent en tête, dans l'ordre de Ma liste.
+        var favs = S.favCats.map(function (f) { return byId[f.id]; }).filter(Boolean);
+        var others = c.cats.filter(function (cat) { return !isFavCat(cat.id); });
+        var cats = [{ id: "all", name: "Toutes les chaînes" }].concat(favs, others);
+        var hearts = [];
+
+        function paintHearts() {
+          hearts.forEach(function (fn) { fn(); });
+        }
+
+        function heartButton(cat, extraClass, key) {
+          var btn = h("button", { class: "fav-btn f " + extraClass, "data-key": key, title: "Catégorie favorite" });
+          function paint() {
+            var on = isFavCat(cat.id);
+            btn.textContent = on ? "♥" : "♡";
+            btn.classList.toggle("on", on);
+            var catBtn = catCol && catCol.querySelector('.cat[data-cat="' + cssEscape(cat.id) + '"]');
+            if (catBtn) catBtn.classList.toggle("fav-cat", on);
+          }
+          btn.addEventListener("click", function () { toggleFavCat(cat); paintHearts(); });
+          hearts.push(paint);
+          return btn;
+        }
 
         function showChannels(catId) {
           current = catId;
           params.cat = catId;
           var list = catId === "all" ? c.items : inCategory(c, catId);
           channelsCol.innerHTML = "";
-          channelsCol.appendChild(h("div", { class: "col-head" }, h("span", { text: "CHAÎNES" }), h("span", { text: String(list.length) })));
+          hearts = hearts.filter(function (fn) { return !fn.head; });
+          var head = h("div", { class: "col-head" }, h("span", { text: "CHAÎNES" }), h("span", { text: String(list.length) }));
+          if (catId !== "all" && byId[catId]) {
+            // Au doigt, les cœurs des pastilles sont masqués : la catégorie se met en favori ici.
+            var hb = heartButton(byId[catId], "cat-head-fav", "catfav-head");
+            hearts[hearts.length - 1].head = true;
+            head.insertBefore(hb, head.lastChild);
+          }
+          channelsCol.appendChild(head);
           lazyList(channelsCol, list, function (ch, i) { return channelRow(list, i); }, 60,
             function (ch) { return "ch-" + ch.id; });
           Array.prototype.forEach.call(catCol.querySelectorAll(".cat"), function (b) {
             b.classList.toggle("current", b.getAttribute("data-cat") === catId);
           });
+          paintHearts();
         }
 
         var catCol = h("div", { class: "col cats" }, h("div", { class: "col-head", text: "CATÉGORIES" }),
           cats.map(function (cat) {
-            return h("button", { class: "cat f" + (cat.id === current ? " current" : ""), "data-cat": cat.id, "data-key": "cat-" + cat.id,
-              onclick: function () { showChannels(cat.id); var first = channelsCol.querySelector(".f"); if (first) focus(first); } },
+            var btn = h("button", { class: "cat f" + (cat.id === current ? " current" : ""), "data-cat": cat.id, "data-key": "cat-" + cat.id,
+              onclick: function () { showChannels(cat.id); var first = channelsCol.querySelector(".channel"); if (first) focus(first); } },
               cat.name);
+            if (cat.id === "all") return h("div", { class: "cat-wrap" }, btn);
+            return h("div", { class: "cat-wrap" }, btn, heartButton(cat, "cat-fav", "catfav-" + cat.id));
           }));
         showChannels(current);
+        if (params.jump) {
+          // Arrivée depuis une catégorie favorite : sélection directe sur la première chaîne.
+          params.jump = false;
+          var first = channelsCol.querySelector(".channel");
+          var top = S.stack[S.stack.length - 1];
+          if (first && top && top.params === params) top.focus = first.getAttribute("data-key");
+        }
         return h("div", { class: "columns" }, catCol, channelsCol);
       });
       return page;
@@ -1434,7 +1533,7 @@
     movieDetail: function (params) {
       var item = params.item;
       var page = h("div", { class: "detail" });
-      var info = S.demo ? Promise.resolve({ info: { plot: "Un film de démonstration pour essayer le lecteur de NovaStream sur votre TV.",
+      var info = S.demo ? Promise.resolve({ info: { plot: "Un film de démonstration pour essayer le lecteur de NaoStream sur votre TV.",
         genre: "Science-fiction", duration: "01:52:00", director: "Réalisation Fictive", cast: "Distribution Fictive" } })
         : detailInfo(item);
       fill(page, info.catch(function () { return {}; }), function (data) {
@@ -1644,11 +1743,17 @@
       var page = h("div", { class: "page" }, h("h1", { class: "page-title display", text: "Ma liste" }));
       var channels = S.favorites.filter(isLive);
       var titles = S.favorites.filter(function (f) { return !isLive(f); });
-      if (!S.favorites.length) {
-        page.appendChild(h("p", { class: "empty", text: "Votre liste est vide. Ajoutez des films et des séries avec « Ma liste », ou des chaînes depuis le lecteur." }));
+      if (!S.favorites.length && !S.favCats.length) {
+        page.appendChild(h("p", { class: "empty", text: "Votre liste est vide. Ajoutez des films et des séries avec « Ma liste », des chaînes ou des catégories de chaînes avec ♡ dans « En direct »." }));
+      }
+      if (S.favCats.length) {
+        page.appendChild(h("h2", { text: "Catégories de chaînes", style: "margin:1rem 0 1.4rem" }));
+        var catGrid = h("div", { class: "grid cat-grid" }, S.favCats.map(function (cat) { return favCatTile(cat, "favp-"); }));
+        page.appendChild(catGrid);
+        fillCatCounts(catGrid);
       }
       if (channels.length) {
-        page.appendChild(h("h2", { text: "Chaînes", style: "margin:1rem 0 1.4rem" }));
+        page.appendChild(h("h2", { text: "Chaînes", style: S.favCats.length ? "margin:3rem 0 1.4rem" : "margin:1rem 0 1.4rem" }));
         page.appendChild(h("div", { class: "grid" }, channels.map(function (c, i) { return channelTile(channels, i, "favp-"); })));
       }
       if (titles.length) {

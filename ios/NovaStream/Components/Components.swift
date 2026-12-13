@@ -233,7 +233,7 @@ struct LoadStateContainer<Content: View>: View {
     }
 }
 
-/// Logo NovaStream : icône + nom, dessiné en vectoriel pour rester net sur tous les écrans.
+/// Logo NaoStream : icône + nom, dessiné en vectoriel pour rester net sur tous les écrans.
 struct NovaLogo: View {
     var height: CGFloat = 32
 
@@ -243,7 +243,7 @@ struct NovaLogo: View {
                 .resizable()
                 .scaledToFit()
                 .frame(width: height, height: height)
-            Text("NovaStream")
+            Text("NaoStream")
                 .font(Theme.display(height * 0.68))
                 .foregroundStyle(.white)
         }

@@ -411,7 +411,7 @@ public class PlayerActivity extends Activity {
 
     private String titleAt(int i) {
         String t = titles[i];
-        return t == null || t.isEmpty() ? "NovaStream" : t;
+        return t == null || t.isEmpty() ? "NaoStream" : t;
     }
 
     private void showBanner() {
