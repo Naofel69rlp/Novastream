@@ -189,6 +189,17 @@ button.setting:focus { outline: none; border-color: var(--accent-light); backgro
 .cat.fav-cat:focus { background: var(--cinema); color: #fff; }
 .cats-hint { color: var(--muted); font-size: 1.05rem; padding: 1.2rem 0.8rem 0.4rem; line-height: 1.4; }
 .cats-hint:empty { display: none; }
+/* Organiser les catégories */
+.cat.cat-tool { color: var(--accent-light); font-weight: 600; }
+.cat.cat-tool.disabled { opacity: 0.4; }
+.cat-tools { display: flex; flex-wrap: wrap; gap: 0.4rem; flex: none; }
+.cat-tools .cat { padding: 0.7rem 1rem; font-size: 1.2rem; border-color: var(--border); }
+.cat.check { display: flex; align-items: center; gap: 0.8rem; }
+.cat.check .box { font-size: 1.5rem; line-height: 1; flex: none; }
+.cat.check.checked { background: var(--active); color: #fff; }
+.cat.check.checked:focus { background: var(--accent); }
+.cat.cat-tool.danger { color: #fff; background: var(--cinema); border-color: var(--cinema); }
+.cat.cat-tool.danger:focus { box-shadow: 0 0 0 0.25rem #fff; }
 .cat-grid { grid-template-columns: repeat(auto-fill, minmax(18rem, 1fr)); }
 .tile.cat-tile { height: auto; min-height: 10rem; gap: 0.5rem; }
 .cat-grid .cat-tile { width: auto; }
@@ -255,6 +266,11 @@ button.setting:focus { outline: none; border-color: var(--accent-light); backgro
   .touch .cat.fav-cat { color: var(--cinema); border-color: var(--cinema); }
   .touch .cat.fav-cat.current { background: var(--cinema); color: #fff; border-color: var(--cinema); }
   .touch .cats-hint { display: none; }
+  .touch .cat-tools { display: contents; }
+  .touch .cats.organizing { flex-wrap: wrap; overflow: visible; }
+  .touch .cats.organizing .cat-tools { display: flex; width: 100%; gap: 0.6rem; margin-bottom: 0.4rem; }
+  .touch .cat.cat-tool { border-color: var(--accent-light); }
+  .touch .cat.check.checked { background: var(--accent); border-color: var(--accent); color: #fff; }
   .touch .cat-grid { grid-template-columns: repeat(auto-fill, minmax(14rem, 1fr)); }
   .touch .cat { border-radius: 99rem; background: var(--card); border: 1px solid var(--border); padding: 0.8rem 1.4rem; font-size: 1.3rem; }
   .touch .cat.current { background: #fff; color: #000; border-color: #fff; font-weight: 700; }

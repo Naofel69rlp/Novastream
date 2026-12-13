@@ -468,7 +468,33 @@
 
   // Catalogue : la copie gardée sur l'appareil s'affiche tout de suite (plus d'attente du serveur à chaque
   // lancement), puis la version à jour est téléchargée en arrière-plan et sert aux écrans suivants.
+  // Catalogue affiché : sans les catégories supprimées par l'utilisateur ni leur contenu (accueil, recherche,
+  // listes). La suppression dure jusqu'à la déconnexion.
   function catalog(section) {
+    return rawCatalog(section).then(function (c) { return visibleCatalog(section, c); });
+  }
+
+  function visibleCatalog(section, c) {
+    var hid = hiddenCats(section);
+    var key = Object.keys(hid).sort().join(",");
+    if (!key) return c;
+    c._vis = c._vis || {};
+    if (!c._vis[key]) {
+      c._vis = {};
+      c._vis[key] = { cats: c.cats.filter(function (cat) { return !hid[cat.id]; }),
+        items: c.items.filter(function (i) { return !hid[i.cat]; }) };
+    }
+    return c._vis[key];
+  }
+
+  var KIND_SECTION = { live: "live", movie: "movies", series: "series" };
+
+  function isHiddenItem(item) {
+    var section = KIND_SECTION[item.kind];
+    return !!(section && item.cat && hiddenCats(section)[item.cat]);
+  }
+
+  function rawCatalog(section) {
     var c = S.catalogs[section];
     if (c && c.items) return Promise.resolve(c);
     if (c && c.then) return c;
@@ -630,28 +656,136 @@
     });
   }
 
-  // Colonne des catégories (direct, films, séries) : les favorites en tête, en rouge ;
-  // un appui long (OK maintenu, doigt posé, touche Menu) met une catégorie en favori ou l'en retire.
+  // Réglages des catégories par section : ordre choisi (« En haut ») et catégories supprimées (masquées).
+  function catPref(key, section) {
+    return (store.get(key, {})[section] || []).slice();
+  }
+
+  function setCatPref(key, section, list) {
+    var all = store.get(key, {});
+    all[section] = list;
+    store.set(key, all);
+    S.version++;
+  }
+
+  function hiddenCats(section) {
+    var o = {};
+    catPref("hiddenCats", section).forEach(function (id) { o[id] = true; });
+    return o;
+  }
+
+  // Colonne des catégories (direct, films, séries).
+  // - ordre : celles montées « En haut », puis les favorites (en rouge), puis les autres ;
+  // - appui long (OK maintenu, doigt posé, touche Menu) : favori ;
+  // - « Organiser » : on coche plusieurs catégories puis « En haut », « Supprimer » ou « Réafficher ».
   function categoryColumn(section, c, current, allName, pick) {
+    var col = h("div", { class: "col cats" });
+    var organizing = false, selected = {}, confirmDel = false;
     var byId = {};
     c.cats.forEach(function (cat) { byId[cat.id] = cat; });
-    var favs = favCatsOf(section).map(function (f) { return byId[f.id]; }).filter(Boolean);
-    var others = c.cats.filter(function (cat) { return !isFavCat(section, cat.id); });
-    var cats = [{ id: "all", name: allName }].concat(favs, others);
-    return h("div", { class: "col cats" }, h("div", { class: "col-head", text: "CATÉGORIES" }),
-      cats.map(function (cat) {
-        var fav = cat.id !== "all" && isFavCat(section, cat.id);
-        var btn = h("button", { class: "cat f" + (cat.id === current ? " current" : "") + (fav ? " fav-cat" : ""),
-          "data-cat": cat.id, "data-key": "cat-" + cat.id, onclick: function () { pick(cat.id); } }, cat.name);
-        if (cat.id !== "all") {
-          btn.__long = function () {
-            toggleFavCat(section, cat);
-            btn.classList.toggle("fav-cat", isFavCat(section, cat.id));
-          };
-        }
-        return btn;
-      }),
-      h("div", { class: "cats-hint", text: IS_TV ? "Maintenez OK sur une catégorie pour la mettre en favori." : "" }));
+
+    function arrange() {
+      var seen = {}, list = [];
+      function add(cat) { if (cat && !seen[cat.id]) { seen[cat.id] = true; list.push(cat); } }
+      catPref("catOrder", section).forEach(function (id) { add(byId[id]); });
+      favCatsOf(section).forEach(function (f) { add(byId[f.id]); });
+      c.cats.forEach(add);
+      return list;
+    }
+
+    function count() { return Object.keys(selected).length; }
+
+    function tool(key, label, action, disabled, extra) {
+      return h("button", { class: "cat cat-tool f" + (disabled ? " disabled" : "") + (extra ? " " + extra : ""), "data-key": key,
+        onclick: function () { if (!disabled) action(); } }, label);
+    }
+
+    function build(focusKey) {
+      col.innerHTML = "";
+      col.classList.toggle("organizing", organizing);
+      var list = arrange();
+      if (!organizing) {
+        col.appendChild(h("div", { class: "col-head", text: "CATÉGORIES" }));
+        col.appendChild(tool("cat-organize", "✎ Organiser", function () { organizing = true; selected = {}; confirmDel = false; build("cat-done"); }));
+        [{ id: "all", name: allName }].concat(list).forEach(function (cat) {
+          var fav = cat.id !== "all" && isFavCat(section, cat.id);
+          var btn = h("button", { class: "cat f" + (cat.id === current ? " current" : "") + (fav ? " fav-cat" : ""),
+            "data-cat": cat.id, "data-key": "cat-" + cat.id, onclick: function () { pick(cat.id); } }, cat.name);
+          if (cat.id === current) btn.setAttribute("data-autofocus", "true");
+          if (cat.id !== "all") {
+            btn.__long = function () {
+              toggleFavCat(section, cat);
+              btn.classList.toggle("fav-cat", isFavCat(section, cat.id));
+            };
+          }
+          col.appendChild(btn);
+        });
+        col.appendChild(h("div", { class: "cats-hint", text: IS_TV ? "Maintenez OK sur une catégorie pour la mettre en favori." : "" }));
+      } else {
+        var n = count();
+        var sel = list.filter(function (cat) { return selected[cat.id]; });
+        col.appendChild(h("div", { class: "col-head" }, h("span", { text: "ORGANISER" }),
+          h("span", { text: n ? n + (n > 1 ? " cochées" : " cochée") : "" })));
+        col.appendChild(h("div", { class: "cat-tools" },
+          tool("cat-up", "⬆ En haut", function () { moveUp(sel); }, !sel.length),
+          confirmDel
+            ? tool("cat-del", "⚠ Confirmer : supprimer " + n, function () { hide(sel); }, !sel.length, "danger")
+            : tool("cat-del", "✕ Supprimer", function () { confirmDel = true; build("cat-del"); }, !sel.length),
+          catPref("catOrder", section).length ? tool("cat-reset", "Ordre d'origine", resetOrder) : null,
+          tool("cat-done", "✓ Terminer", function () { organizing = false; selected = {}; confirmDel = false; build("cat-organize"); })));
+        col.appendChild(h("div", { class: "cats-hint", text: confirmDel
+          ? "Les catégories supprimées et tout leur contenu disparaissent de l'appli, recherche comprise, jusqu'à la prochaine déconnexion."
+          : "Cochez des catégories avec OK, puis choisissez une action." }));
+        list.forEach(function (cat) { col.appendChild(checkRow(cat)); });
+      }
+      if (focusKey) {
+        var el = col.querySelector('[data-key="' + cssEscape(focusKey) + '"]');
+        if (el) setTimeout(function () { if (el.isConnected) focus(el); }, 0);
+      }
+    }
+
+    function checkRow(cat) {
+      var on = !!selected[cat.id];
+      return h("button", { class: "cat f check" + (on ? " checked" : "") + (isFavCat(section, cat.id) ? " fav-cat" : ""),
+        "data-cat": cat.id, "data-key": "cat-" + cat.id,
+        onclick: function () {
+          if (selected[cat.id]) delete selected[cat.id]; else selected[cat.id] = true;
+          confirmDel = false;
+          build("cat-" + cat.id);
+        } }, h("span", { class: "box", text: on ? "☑" : "☐" }), cat.name);
+    }
+
+    function moveUp(list) {
+      var ids = list.map(function (cat) { return cat.id; });
+      var rest = catPref("catOrder", section).filter(function (id) { return ids.indexOf(id) < 0; });
+      setCatPref("catOrder", section, ids.concat(rest));
+      selected = {}; confirmDel = false;
+      toast(ids.length > 1 ? ids.length + " catégories montées en haut" : "« " + list[0].name + " » montée en haut");
+      build("cat-" + ids[0]);
+    }
+
+    // Suppression définitive (jusqu'à la déconnexion) : la catégorie, son contenu et ses favoris disparaissent.
+    function hide(list) {
+      var ids = list.map(function (cat) { return cat.id; });
+      var hidden = catPref("hiddenCats", section).filter(function (id) { return ids.indexOf(id) < 0; });
+      setCatPref("hiddenCats", section, hidden.concat(ids));
+      var before = S.favCats.length;
+      S.favCats = S.favCats.filter(function (f) { return !(catSection(f) === section && ids.indexOf(f.id) >= 0); });
+      if (S.favCats.length !== before) store.set("favCats", S.favCats);
+      toast(ids.length > 1 ? ids.length + " catégories supprimées" : "« " + list[0].name + " » supprimée");
+      if (ids.indexOf(current) >= 0) pick("all", true);
+      render();  // l'écran est reconstruit avec le catalogue sans ces catégories
+    }
+
+    function resetOrder() {
+      setCatPref("catOrder", section, []);
+      toast("Ordre d'origine rétabli");
+      build("cat-done");
+    }
+
+    col.__setCurrent = function (id) { current = id; };
+    build();
+    return col;
   }
 
   // Appui long : OK maintenu sur la télécommande, ou doigt / clic maintenu.
@@ -1519,7 +1653,7 @@
       page.appendChild(rows);
 
       if (S.favorites.length) {
-        rows.appendChild(section("Ma liste", S.favorites.slice(0, 20).map(function (f) {
+        rows.appendChild(section("Ma liste", S.favorites.filter(function (f) { return !isHiddenItem(f); }).slice(0, 20).map(function (f) {
           return f.kind === "live" ? channelTile(S.favorites.filter(isLive), S.favorites.filter(isLive).indexOf(f), "fav-") : posterCard(f, "fav-" + f.kind + "-" + f.id);
         })));
       }
@@ -1567,13 +1701,14 @@
           channelsCol.appendChild(h("div", { class: "col-head" }, h("span", { text: "CHAÎNES" }), h("span", { text: String(list.length) })));
           lazyList(channelsCol, list, function (ch, i) { return channelRow(list, i); }, 60,
             function (ch) { return "ch-" + ch.id; });
-          Array.prototype.forEach.call(catCol.querySelectorAll(".cat"), function (b) {
+          catCol.__setCurrent(catId);
+          Array.prototype.forEach.call(catCol.querySelectorAll(".cat:not(.check)"), function (b) {
             b.classList.toggle("current", b.getAttribute("data-cat") === catId);
           });
         }
 
-        var catCol = categoryColumn("live", c, current, "Toutes les chaînes", function (id) {
-          showChannels(id); var first = channelsCol.querySelector(".channel"); if (first) focus(first);
+        var catCol = categoryColumn("live", c, current, "Toutes les chaînes", function (id, stay) {
+          showChannels(id); var first = channelsCol.querySelector(".channel"); if (first && !stay) focus(first);
         });
         showChannels(current);
         jumpToFirst(params, channelsCol.querySelector(".channel"));
@@ -1796,8 +1931,9 @@
 
     favorites: function () {
       var page = h("div", { class: "page" }, h("h1", { class: "page-title display", text: "Ma liste" }));
-      var channels = S.favorites.filter(isLive);
-      var titles = S.favorites.filter(function (f) { return !isLive(f); });
+      var shown = S.favorites.filter(function (f) { return !isHiddenItem(f); });
+      var channels = shown.filter(isLive);
+      var titles = shown.filter(function (f) { return !isLive(f); });
       if (!S.favorites.length && !S.favCats.length) {
         page.appendChild(h("p", { class: "empty", text: "Votre liste est vide. Ajoutez des films et des séries avec « Ma liste », des chaînes avec ♡, ou une catégorie par un appui long dessus." }));
       }
@@ -2079,13 +2215,14 @@
         lazyList(grid, list, function (item) { return posterCard(item); }, 48,
           function (item) { return item.kind + "-" + item.id; });
         right.scrollTop = 0;
-        Array.prototype.forEach.call(catCol.querySelectorAll(".cat"), function (b) {
+        catCol.__setCurrent(catId);
+        Array.prototype.forEach.call(catCol.querySelectorAll(".cat:not(.check)"), function (b) {
           b.classList.toggle("current", b.getAttribute("data-cat") === catId);
         });
       }
 
-      var catCol = categoryColumn(section, c, current, "Tout", function (id) {
-        show(id); var first = grid.querySelector(".f"); if (first) focus(first);
+      var catCol = categoryColumn(section, c, current, "Tout", function (id, stay) {
+        show(id); var first = grid.querySelector(".f"); if (first && !stay) focus(first);
       });
       show(current);
       jumpToFirst(params, grid.querySelector(".f"));
@@ -2111,6 +2248,7 @@
     store.remove("creds");
     store.remove("demo");
     store.remove("user");
+    store.remove("hiddenCats");  // les catégories supprimées reviennent seulement après une déconnexion
     if (window.Android && window.Android.clearCatalogCache) window.Android.clearCatalogCache();
     S.user = null;
     S.catalogs = {};
