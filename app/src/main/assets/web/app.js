@@ -252,9 +252,11 @@
   // listes allégées). Dans un navigateur, on interroge directement le serveur.
   var VIA_APP = !!window.Android && location.pathname.indexOf("/web/") === 0;
 
-  function httpGet(url, compact, cached) {
+  function httpGet(url, compact, cached, signal) {
     if (VIA_APP) {
-      return fetch("/api?u=" + encodeURIComponent(url) + (compact ? "&compact=1" : "") + (cached ? "&cached=1" : ""), { cache: "no-store" })
+      var init = { cache: "no-store" };
+      if (signal) init.signal = signal;
+      return fetch("/api?u=" + encodeURIComponent(url) + (compact ? "&compact=1" : "") + (cached ? "&cached=1" : ""), init)
         .catch(function () { throw new Error("Impossible de joindre le serveur. Vérifiez l'URL ou votre connexion."); })
         .then(function (r) {
           return r.text().then(function (text) {
@@ -289,12 +291,12 @@
   var Xtream = {
     creds: null,
 
-    api: function (action, params, compact, cached) {
+    api: function (action, params, compact, cached, signal) {
       var c = Xtream.creds;
       var q = "username=" + encodeURIComponent(c.username) + "&password=" + encodeURIComponent(c.password);
       if (action) q += "&action=" + action;
       Object.keys(params || {}).forEach(function (k) { q += "&" + k + "=" + encodeURIComponent(params[k]); });
-      return httpGet(c.server + "/player_api.php?" + q, compact, cached).then(function (text) {
+      return httpGet(c.server + "/player_api.php?" + q, compact, cached, signal).then(function (text) {
         try { return JSON.parse(text); }
         catch (e) { throw new Error("Réponse inattendue du serveur (pas du JSON valide)."); }
       });
@@ -320,8 +322,8 @@
       });
     },
 
-    list: function (action, cached) {
-      return Xtream.api(action, null, true, cached).then(function (d) { return Array.isArray(d) ? d : []; });
+    list: function (action, cached, signal) {
+      return Xtream.api(action, null, true, cached, signal).then(function (d) { return Array.isArray(d) ? d : []; });
     },
 
     streamUrl: function (kind, id, ext) {
@@ -459,9 +461,9 @@
     series: ["get_series_categories", "get_series", seriesItem]
   };
 
-  function loadCatalog(section, cached) {
+  function loadCatalog(section, cached, signal) {
     var a = CATALOG_ACTIONS[section];
-    return Promise.all([Xtream.list(a[0], cached), Xtream.list(a[1], cached)]).then(function (r) {
+    return Promise.all([Xtream.list(a[0], cached, signal), Xtream.list(a[1], cached, signal)]).then(function (r) {
       return { cats: r[0].map(category), items: r[1].map(a[2]).filter(function (i) { return i.id; }) };
     });
   }
@@ -519,26 +521,47 @@
   }
 
   // Mises à jour en arrière-plan, une liste à la fois, après l'affichage du premier écran.
-  var refreshQueue = [], refreshing = false;
+  // Jamais pendant une vidéo : ces listes pèsent souvent des dizaines de Mo et prendraient le débit et le
+  // processeur de la TV à la chaîne en cours. Celle en cours est annulée, puis reprise au retour au menu.
+  var refreshQueue = [], refreshing = false, refreshCtl = null, watching = false;
 
   function refreshLater(section) {
     if (S.fresh[section] || refreshQueue.indexOf(section) !== -1) return;
     refreshQueue.push(section);
-    if (!refreshing) setTimeout(nextRefresh, 2500);
+    if (!refreshing && !watching) { refreshing = true; setTimeout(nextRefresh, 2500); }
   }
 
   function nextRefresh() {
+    if (watching) { refreshing = false; return; }
     var section = refreshQueue.shift();
     if (!section) { refreshing = false; return; }
     refreshing = true;
     var session = S.session;
-    loadCatalog(section, false).then(function (data) {
+    var ctl = window.AbortController ? new AbortController() : null;
+    refreshCtl = ctl;
+    loadCatalog(section, false, ctl && ctl.signal).then(function (data) {
       if (session !== S.session) return;
       S.fresh[section] = true;
       if (data.items.length) S.catalogs[section] = data;
-    }, function () { /* serveur indisponible : on garde la copie */ }).then(function () {
+    }, function () {
+      // Annulée parce qu'une vidéo démarre : on la refera. Serveur indisponible : on garde la copie.
+      if (ctl && ctl.signal.aborted && session === S.session && refreshQueue.indexOf(section) === -1) refreshQueue.unshift(section);
+    }).then(function () {
+      if (refreshCtl === ctl) refreshCtl = null;
+      if (watching) { refreshing = false; return; }
       setTimeout(nextRefresh, 300);
     });
+  }
+
+  // Appelé quand une vidéo s'ouvre (true) puis quand on revient au menu (false).
+  function setWatching(on) {
+    watching = on;
+    if (on) {
+      if (refreshCtl) refreshCtl.abort();
+    } else if (!refreshing && refreshQueue.length) {
+      refreshing = true;
+      setTimeout(nextRefresh, 2500);
+    }
   }
 
   // Tri « plus récents d'abord » et tri par catégorie calculés une seule fois par catalogue.
@@ -865,6 +888,7 @@
     payload.dub = kind !== "live" && store.get("dubAuto", false);
     Sound.playing(true);
     if (window.Android && window.Android.play) {
+      setWatching(true);
       window.Android.play(JSON.stringify(payload));
       return;
     }
@@ -2281,7 +2305,7 @@
     focus: function () { var el = document.activeElement; if (!el || el === document.body) focus(defaultFocus()); },
     // Appelés par Android quand l'appli passe au second plan (lecteur ouvert…) puis revient.
     pause: function () { Sound.visible(false); },
-    resume: function () { Sound.visible(true); DL.tick(); DL.repaint(); }
+    resume: function () { Sound.visible(true); DL.tick(); DL.repaint(); setWatching(false); }
   };
 
   // ---------------------------------------------------------------- Démarrage

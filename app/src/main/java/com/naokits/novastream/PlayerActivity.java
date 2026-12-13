@@ -3,11 +3,14 @@ package com.naokits.novastream;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
+import android.content.Context;
 import android.content.Intent;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
+import android.net.wifi.WifiManager;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -34,6 +37,7 @@ import androidx.media3.common.TrackSelectionOverride;
 import androidx.media3.common.TrackSelectionParameters;
 import androidx.media3.common.Tracks;
 import androidx.media3.common.util.UnstableApi;
+import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.DefaultDataSource;
 import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.datasource.HttpDataSource;
@@ -70,12 +74,16 @@ public class PlayerActivity extends Activity {
     static final String EXTRA_FIRST_NUMBER = "firstNumber";
 
     /**
-     * Démarrage rapide : la vidéo part dès 1 s d'image en réserve (2,5 s par défaut), et 2 s après une coupure
-     * (5 s par défaut). La réserve continue ensuite de se remplir jusqu'à 50 s comme avant.
+     * Films et séries : la vidéo part dès 1 s d'image en réserve (2,5 s par défaut), et 2 s après une coupure
+     * (5 s par défaut) ; ils se téléchargent plus vite qu'ils ne se lisent, la réserve grossit ensuite jusqu'à 50 s.
+     * Les chaînes en direct ont leurs propres réglages (voir {@link LiveTuning}).
      */
     private static final int START_BUFFER_MS = 1000;
     private static final int REBUFFER_MS = 2000;
     private static final int MAX_BUFFER_MS = 50000;
+
+    /** Reconnexions automatiques d'affilée d'une chaîne (sans image entre deux) avant d'afficher l'erreur. */
+    private static final int LIVE_MAX_RECONNECTS = 6;
 
     private static final String[] RESIZE_KEYS = {"fit", "zoom", "fill"};
     private static final String[] RESIZE_LABELS = {"Adapté à l'écran", "Plein écran (zoom)", "Étiré"};
@@ -90,6 +98,16 @@ public class PlayerActivity extends Activity {
     private DefaultHttpDataSource.Factory http;
     private int uaIndex;
     private int uaTries;
+    private int liveReconnects;
+    private boolean livePlayed;  // la chaîne en cours a déjà affiché de l'image
+    private LiveTuning.LiveLoadControl liveLoad;
+    private WifiManager.WifiLock wifiLock;
+    private final Runnable liveReconnect = () -> {
+        if (player == null) return;
+        player.seekToDefaultPosition();
+        player.prepare();
+        player.play();
+    };
     private String[] primaryUrls;
     private String[][] alts;
     private int[] altUsed;
@@ -257,22 +275,36 @@ public class PlayerActivity extends Activity {
         setContentView(root);
 
         uaIndex = UserAgents.index(this);
+        // Direct : une connexion qui ne reçoit plus rien depuis 10 s est rouverte (30 s pour les films, dont le
+        // serveur peut mettre du temps à répondre sur un gros fichier).
         http = new DefaultHttpDataSource.Factory()
                 .setUserAgent(UserAgents.ALL[uaIndex])
                 .setAllowCrossProtocolRedirects(true)
-                .setConnectTimeoutMs(15000)
-                .setReadTimeoutMs(30000);
+                .setConnectTimeoutMs(live ? LiveTuning.CONNECT_TIMEOUT_MS : 15000)
+                .setReadTimeoutMs(live ? LiveTuning.READ_TIMEOUT_MS : 30000);
         // Chaînes en MPEG-TS : l'image démarre sur la première image complète reçue, sans attendre
         // la prochaine image clé « IDR » (souvent plusieurs secondes plus loin sur les flux IPTV).
         DefaultExtractorsFactory extractors = new DefaultExtractorsFactory()
                 .setTsExtractorFlags(DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES);
-        DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
-                .setBufferDurationsMs(MAX_BUFFER_MS, MAX_BUFFER_MS, START_BUFFER_MS, REBUFFER_MS)
-                .build();
+        DataSource.Factory data = new DefaultDataSource.Factory(this, http);
+        DefaultMediaSourceFactory sources;
+        DefaultLoadControl loadControl;
+        if (live) {
+            // Chaîne en flux continu (.ts) : une fermeture par le serveur n'est pas la fin du programme.
+            if (!isHls(urls[index])) data = LiveTuning.EndlessDataSource.factory(data);
+            sources = new DefaultMediaSourceFactory(data, extractors).setLoadErrorHandlingPolicy(new LiveTuning.ErrorPolicy());
+            liveLoad = new LiveTuning.LiveLoadControl();
+            loadControl = liveLoad;
+        } else {
+            sources = new DefaultMediaSourceFactory(data, extractors);
+            loadControl = new DefaultLoadControl.Builder()
+                    .setBufferDurationsMs(MAX_BUFFER_MS, MAX_BUFFER_MS, START_BUFFER_MS, REBUFFER_MS)
+                    .build();
+        }
         // Si le décodeur matériel principal refuse le flux, on essaie le suivant au lieu d'échouer.
         DefaultRenderersFactory renderers = new DefaultRenderersFactory(this).setEnableDecoderFallback(true);
         player = new ExoPlayer.Builder(this, renderers)
-                .setMediaSourceFactory(new DefaultMediaSourceFactory(new DefaultDataSource.Factory(this, http), extractors))
+                .setMediaSourceFactory(sources)
                 .setLoadControl(loadControl)
                 .setSeekBackIncrementMs(10000)
                 .setSeekForwardIncrementMs(30000)
@@ -324,8 +356,18 @@ public class PlayerActivity extends Activity {
         player.addListener(new Player.Listener() {
             @Override
             public void onMediaItemTransition(MediaItem mediaItem, int reason) {
+                // Direct : si le flux d'une chaîne se termine quand même, le lecteur passerait tout seul à la
+                // suivante. On reste sur la même chaîne et on la relance.
+                if (live && reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO && player.getCurrentMediaItemIndex() > 0) {
+                    player.seekToDefaultPosition(player.getCurrentMediaItemIndex() - 1);
+                    return;
+                }
                 hideError();
                 showBanner();
+                liveReconnects = 0;
+                livePlayed = false;
+                handler.removeCallbacks(liveReconnect);
+                if (liveLoad != null) liveLoad.newChannel();
                 if (dubber != null && dubber.isActive()) {
                     dubber.stop();
                     dubPending = true;
@@ -339,6 +381,11 @@ public class PlayerActivity extends Activity {
                     player.prepare();
                     return;
                 }
+                // Direct : la chaîne jouait et vient de couper (réseau, serveur, flux abîmé). On la rouvre
+                // toute seule au lieu de rester figé ou d'afficher une erreur. Même un refus d'accès passe par
+                // là : la chaîne marchait avec cet identifiant, c'est le plus souvent l'ancienne connexion pas
+                // encore libérée par le serveur.
+                if (live && livePlayed && LiveTuning.isRecoverable(error) && tryLiveReconnect()) return;
                 // Accès refusé : le serveur n'accepte peut-être pas cet identifiant de lecteur, on essaie le suivant.
                 int code = httpCode(error);
                 boolean refused = code == 401 || code == 403 || code == 406;
@@ -367,7 +414,16 @@ public class PlayerActivity extends Activity {
 
             @Override
             public void onPlaybackStateChanged(int state) {
+                // Un flux en direct ne doit jamais « finir » : le serveur a fermé la connexion, on la rouvre.
+                if (state == Player.STATE_ENDED && live) {
+                    if (!livePlayed || !tryLiveReconnect()) {
+                        showErrorText("La chaîne s'est arrêtée et ne revient pas pour l'instant (flux coupé par le serveur).");
+                    }
+                    return;
+                }
                 if (state == Player.STATE_READY) {
+                    liveReconnects = 0;
+                    livePlayed = true;
                     UserAgents.remember(PlayerActivity.this, uaIndex);
                     uaTries = 0;
                     if (dubPending) {
@@ -381,6 +437,48 @@ public class PlayerActivity extends Activity {
         player.prepare();
         player.play();
         showBanner();
+    }
+
+    /**
+     * Programme la réouverture de la chaîne en cours (après 0,7 s, puis un peu plus à chaque essai) ;
+     * false quand il y a déjà eu trop d'essais d'affilée sans image.
+     */
+    private boolean tryLiveReconnect() {
+        if (liveReconnects >= LIVE_MAX_RECONNECTS) return false;
+        liveReconnects++;
+        handler.removeCallbacks(liveReconnect);
+        handler.postDelayed(liveReconnect, Math.min(4000, 700L * liveReconnects));
+        return true;
+    }
+
+    private static boolean isHls(String url) {
+        return url != null && url.toLowerCase(Locale.ROOT).contains(".m3u8");
+    }
+
+    /**
+     * Garde le Wi-Fi en mode « faible latence » (Android 10+) ou « haute performance » tant que le lecteur est à
+     * l'écran : sans ça, la TV peut mettre sa carte Wi-Fi en économie d'énergie entre deux paquets, ce qui
+     * provoque de petites pertes de débit. Sans effet sur une TV branchée en câble Ethernet.
+     */
+    private void holdWifi(boolean hold) {
+        try {
+            if (!hold) {
+                if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
+                return;
+            }
+            if (wifiLock == null) {
+                WifiManager wifi = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                if (wifi == null) return;
+                @SuppressWarnings("deprecation")
+                int mode = Build.VERSION.SDK_INT >= 29 ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                        : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+                wifiLock = wifi.createWifiLock(mode, "NaoStream:lecture");
+                wifiLock.setReferenceCounted(false);
+            }
+            if (!wifiLock.isHeld()) wifiLock.acquire();
+        } catch (RuntimeException ignored) {
+            // Pas de Wi-Fi sur l'appareil ou refus du système : la lecture continue normalement.
+        }
     }
 
     private MediaItem mediaItem(int i) {
@@ -623,6 +721,11 @@ public class PlayerActivity extends Activity {
         buttons.setGravity(Gravity.CENTER);
         Button retry = button("Réessayer", v -> {
             hideError();
+            if (live) {
+                // Une chaîne repart toujours du direct, avec un nouveau lot d'essais automatiques.
+                liveReconnects = 0;
+                player.seekToDefaultPosition();
+            }
             player.prepare();
             player.play();
         });
@@ -681,6 +784,11 @@ public class PlayerActivity extends Activity {
         } else {
             why = "Le lecteur a répondu : " + error.getErrorCodeName() + ".";
         }
+        showErrorText(why);
+    }
+
+    private void showErrorText(String why) {
+        handler.removeCallbacks(liveReconnect);
         errorText.setText(why + "\nVous pouvez aussi essayer un autre lecteur (VLC, MX Player…)"
                 + (live ? " ou l'autre format du flux dans Paramètres." : "."));
         errorPanel.setVisibility(View.VISIBLE);
@@ -794,17 +902,20 @@ public class PlayerActivity extends Activity {
     protected void onStop() {
         super.onStop();
         if (player != null) player.pause();
+        holdWifi(false);
     }
 
     @Override
     protected void onStart() {
         super.onStart();
+        holdWifi(true);
         if (player != null && errorPanel.getVisibility() != View.VISIBLE) player.play();
     }
 
     @Override
     protected void onDestroy() {
         handler.removeCallbacksAndMessages(null);
+        holdWifi(false);
         if (dubber != null) dubber.release();
         if (player != null) {
             player.release();
