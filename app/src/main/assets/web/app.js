@@ -446,7 +446,7 @@
     fresh: {},     // listes déjà rechargées depuis le serveur pendant cette session
     session: 0,
     favorites: store.get("favorites", []),
-    favCats: store.get("favCats", []),  // catégories de chaînes favorites : { id, name }
+    favCats: store.get("favCats", []),  // catégories favorites : { section (live/movies/series), id, name }
     liveFormat: store.get("liveFormat", "ts"),
     stack: [],     // pile de navigation : { name, params, focus, el (écran gardé) }
     root: "home",
@@ -565,51 +565,151 @@
     S.version++;
   }
 
-  // Catégories de chaînes en favori (ex. « AS Thaïlande », « Europe France divertissement »).
-  function isFavCat(id) {
-    return S.favCats.some(function (c) { return c.id === id; });
+  // Catégories en favori (ex. « AS Thaïlande », « Europe France divertissement »), pour le direct,
+  // les films et les séries. Les anciennes entrées sans section sont des catégories de chaînes.
+  var CAT_SECTIONS = {
+    live: { icon: "live", one: " chaîne", many: " chaînes", title: "Catégories de chaînes" },
+    movies: { icon: "movies", one: " film", many: " films", title: "Catégories de films" },
+    series: { icon: "series", one: " série", many: " séries", title: "Catégories de séries" }
+  };
+
+  function catSection(c) { return c.section || "live"; }
+
+  function favCatsOf(section) {
+    return S.favCats.filter(function (c) { return catSection(c) === section; });
   }
 
-  function toggleFavCat(cat) {
-    if (isFavCat(cat.id)) {
-      S.favCats = S.favCats.filter(function (c) { return c.id !== cat.id; });
-      toast("Catégorie retirée des favoris");
+  function isFavCat(section, id) {
+    return S.favCats.some(function (c) { return catSection(c) === section && c.id === id; });
+  }
+
+  function toggleFavCat(section, cat) {
+    if (isFavCat(section, cat.id)) {
+      S.favCats = S.favCats.filter(function (c) { return !(catSection(c) === section && c.id === cat.id); });
+      toast("« " + cat.name + " » retirée des favoris");
     } else {
-      S.favCats.unshift({ id: cat.id, name: cat.name });
-      toast("Catégorie ajoutée aux favoris");
+      S.favCats.unshift({ section: section, id: cat.id, name: cat.name });
+      toast("« " + cat.name + " » ajoutée aux favoris");
     }
     store.set("favCats", S.favCats);
     S.version++;
   }
 
-  // Ouvre « En direct » directement sur une catégorie, sélection sur sa première chaîne.
-  function openLiveCategory(id) {
-    S.root = "live";
-    S.stack = [{ name: "live", params: { cat: id, jump: true }, focus: "cat-" + id }];
+  // Ouvre la section (direct, films, séries) sur une catégorie, sélection sur son premier élément.
+  function openCategory(section, id) {
+    S.root = section;
+    S.stack = [{ name: section, params: { cat: id, jump: true }, focus: "cat-" + id }];
     lastContentFocus = null;
     render();
   }
 
-  function favCatTile(cat, prefix, count) {
-    return h("button", { class: "tile cat-tile f", "data-key": (prefix || "") + "fcat-" + cat.id,
-      onclick: function () { openLiveCategory(cat.id); } },
-      h("span", { class: "cat-tile-icon" }, icon("live")),
-      h("div", { class: "name", text: cat.name }),
-      count != null ? h("div", { class: "muted count", text: count + (count > 1 ? " chaînes" : " chaîne") }) : null);
+  function countLabel(section, n) {
+    var d = CAT_SECTIONS[section];
+    return n + (n > 1 ? d.many : d.one);
   }
 
-  // Nombre de chaînes par catégorie, rempli dès que le catalogue du direct est prêt.
-  function fillCatCounts(container) {
-    catalog("live").then(function (c) {
-      Array.prototype.forEach.call(container.querySelectorAll(".cat-tile"), function (t) {
-        var id = t.getAttribute("data-key").replace(/^.*fcat-/, "");
-        var n = inCategory(c, id).length;
-        var el = t.querySelector(".count");
-        if (!el) { el = h("div", { class: "muted count" }); t.appendChild(el); }
-        el.textContent = n + (n > 1 ? " chaînes" : " chaîne");
-      });
-    }, function () {});
+  function favCatTile(cat, prefix) {
+    var section = catSection(cat);
+    return h("button", { class: "tile cat-tile f", "data-key": (prefix || "") + "fcat-" + section + "-" + cat.id,
+      "data-sec": section, "data-cat": cat.id, onclick: function () { openCategory(section, cat.id); } },
+      h("span", { class: "cat-tile-icon" }, icon(CAT_SECTIONS[section].icon)),
+      h("div", { class: "name", text: cat.name }),
+      h("div", { class: "muted count" }));
   }
+
+  // Nombre d'éléments par catégorie, rempli dès que le catalogue concerné est prêt.
+  function fillCatCounts(container) {
+    ["live", "movies", "series"].forEach(function (section) {
+      var tiles = container.querySelectorAll('.cat-tile[data-sec="' + section + '"]');
+      if (!tiles.length) return;
+      catalog(section).then(function (c) {
+        Array.prototype.forEach.call(tiles, function (t) {
+          t.querySelector(".count").textContent = countLabel(section, inCategory(c, t.getAttribute("data-cat")).length);
+        });
+      }, function () {});
+    });
+  }
+
+  // Colonne des catégories (direct, films, séries) : les favorites en tête, en rouge ;
+  // un appui long (OK maintenu, doigt posé, touche Menu) met une catégorie en favori ou l'en retire.
+  function categoryColumn(section, c, current, allName, pick) {
+    var byId = {};
+    c.cats.forEach(function (cat) { byId[cat.id] = cat; });
+    var favs = favCatsOf(section).map(function (f) { return byId[f.id]; }).filter(Boolean);
+    var others = c.cats.filter(function (cat) { return !isFavCat(section, cat.id); });
+    var cats = [{ id: "all", name: allName }].concat(favs, others);
+    return h("div", { class: "col cats" }, h("div", { class: "col-head", text: "CATÉGORIES" }),
+      cats.map(function (cat) {
+        var fav = cat.id !== "all" && isFavCat(section, cat.id);
+        var btn = h("button", { class: "cat f" + (cat.id === current ? " current" : "") + (fav ? " fav-cat" : ""),
+          "data-cat": cat.id, "data-key": "cat-" + cat.id, onclick: function () { pick(cat.id); } }, cat.name);
+        if (cat.id !== "all") {
+          btn.__long = function () {
+            toggleFavCat(section, cat);
+            btn.classList.toggle("fav-cat", isFavCat(section, cat.id));
+          };
+        }
+        return btn;
+      }),
+      h("div", { class: "cats-hint", text: IS_TV ? "Maintenez OK sur une catégorie pour la mettre en favori." : "" }));
+  }
+
+  // Appui long : OK maintenu sur la télécommande, ou doigt / clic maintenu.
+  var LONG_MS = 600;
+  var keyPress = null;
+
+  function longPressKeyDown(e, target) {
+    if (!target || !target.__long) return false;
+    e.preventDefault();
+    if (e.repeat || keyPress) return true;
+    var state = keyPress = { el: target, done: false };
+    state.timer = setTimeout(function () {
+      state.done = true;
+      Sound.click();
+      target.__long();
+    }, LONG_MS);
+    return true;
+  }
+
+  document.addEventListener("keyup", function (e) {
+    if (e.key !== "Enter" || !keyPress) return;
+    var state = keyPress;
+    keyPress = null;
+    clearTimeout(state.timer);
+    e.preventDefault();
+    if (!state.done && document.contains(state.el)) state.el.click();
+  });
+
+  (function () {
+    var touch = null, suppressUntil = 0;
+    document.addEventListener("pointerdown", function (e) {
+      var el = e.target && e.target.closest && e.target.closest(".cat");
+      if (!el || !el.__long || (e.button && e.button !== 0)) return;
+      var state = touch = { el: el, x: e.clientX, y: e.clientY };
+      state.timer = setTimeout(function () {
+        if (touch !== state) return;
+        touch = null;
+        suppressUntil = Date.now() + 800;
+        if (navigator.vibrate) { try { navigator.vibrate(30); } catch (err) { /* sans vibreur */ } }
+        el.__long();
+      }, LONG_MS);
+    }, true);
+    function cancel() { if (touch) { clearTimeout(touch.timer); touch = null; } }
+    document.addEventListener("pointermove", function (e) {
+      if (touch && (Math.abs(e.clientX - touch.x) > 12 || Math.abs(e.clientY - touch.y) > 12)) cancel();
+    }, true);
+    document.addEventListener("pointerup", cancel, true);
+    document.addEventListener("pointercancel", cancel, true);
+    // Après un appui long, le relâchement ne doit pas aussi ouvrir la catégorie.
+    document.addEventListener("click", function (e) {
+      if (Date.now() < suppressUntil && e.target && e.target.closest && e.target.closest(".cat")) {
+        suppressUntil = 0; e.preventDefault(); e.stopImmediatePropagation();
+      }
+    }, true);
+    document.addEventListener("contextmenu", function (e) {
+      if (e.target && e.target.closest && e.target.closest(".cat")) e.preventDefault();
+    }, true);
+  })();
 
   // ---------------------------------------------------------------- Lecture
 
@@ -995,11 +1095,6 @@
       if (!wrap || !wrap.classList.contains("channel-wrap")) return null;
       return wrap.querySelector(cur.classList.contains("channel") ? ".channel" : ".fav-btn");
     }
-    if (parent.classList.contains("cat-wrap") && (dir === "up" || dir === "down")) {
-      var cw = dir === "up" ? parent.previousElementSibling : parent.nextElementSibling;
-      if (!cw || !cw.classList.contains("cat-wrap")) return null;
-      return cw.querySelector(cur.classList.contains("cat") ? ".cat" : ".fav-btn");
-    }
     return null;
   }
 
@@ -1083,6 +1178,10 @@
       move({ ArrowUp: "up", ArrowDown: "down", ArrowLeft: "left", ArrowRight: "right" }[key]);
       fastScroll = false;
       return;
+    }
+    if (key === "Enter" && !typing && longPressKeyDown(e, target)) return;
+    if ((key === "ContextMenu" || key === "Menu") && target && target.__long) {
+      e.preventDefault(); target.__long(); return;
     }
     if (key === "Enter" && target && target.classList.contains("f") && !typing) {
       e.preventDefault(); target.click(); return;
@@ -1456,72 +1555,28 @@
       var body = h("div");
       page.appendChild(body);
       fill(body, catalog("live"), function (c) {
-        var byId = {};
-        c.cats.forEach(function (cat) { byId[cat.id] = cat; });
-        var current = params.cat && (params.cat === "all" || byId[params.cat]) ? params.cat : "all";
+        var known = params.cat === "all" || c.cats.some(function (cat) { return cat.id === params.cat; });
+        var current = params.cat && known ? params.cat : "all";
         var channelsCol = h("div", { class: "col list" });
-        // Les catégories favorites passent en tête, dans l'ordre de Ma liste.
-        var favs = S.favCats.map(function (f) { return byId[f.id]; }).filter(Boolean);
-        var others = c.cats.filter(function (cat) { return !isFavCat(cat.id); });
-        var cats = [{ id: "all", name: "Toutes les chaînes" }].concat(favs, others);
-        var hearts = [];
-
-        function paintHearts() {
-          hearts.forEach(function (fn) { fn(); });
-        }
-
-        function heartButton(cat, extraClass, key) {
-          var btn = h("button", { class: "fav-btn f " + extraClass, "data-key": key, title: "Catégorie favorite" });
-          function paint() {
-            var on = isFavCat(cat.id);
-            btn.textContent = on ? "♥" : "♡";
-            btn.classList.toggle("on", on);
-            var catBtn = catCol && catCol.querySelector('.cat[data-cat="' + cssEscape(cat.id) + '"]');
-            if (catBtn) catBtn.classList.toggle("fav-cat", on);
-          }
-          btn.addEventListener("click", function () { toggleFavCat(cat); paintHearts(); });
-          hearts.push(paint);
-          return btn;
-        }
 
         function showChannels(catId) {
           current = catId;
           params.cat = catId;
           var list = catId === "all" ? c.items : inCategory(c, catId);
           channelsCol.innerHTML = "";
-          hearts = hearts.filter(function (fn) { return !fn.head; });
-          var head = h("div", { class: "col-head" }, h("span", { text: "CHAÎNES" }), h("span", { text: String(list.length) }));
-          if (catId !== "all" && byId[catId]) {
-            // Au doigt, les cœurs des pastilles sont masqués : la catégorie se met en favori ici.
-            var hb = heartButton(byId[catId], "cat-head-fav", "catfav-head");
-            hearts[hearts.length - 1].head = true;
-            head.insertBefore(hb, head.lastChild);
-          }
-          channelsCol.appendChild(head);
+          channelsCol.appendChild(h("div", { class: "col-head" }, h("span", { text: "CHAÎNES" }), h("span", { text: String(list.length) })));
           lazyList(channelsCol, list, function (ch, i) { return channelRow(list, i); }, 60,
             function (ch) { return "ch-" + ch.id; });
           Array.prototype.forEach.call(catCol.querySelectorAll(".cat"), function (b) {
             b.classList.toggle("current", b.getAttribute("data-cat") === catId);
           });
-          paintHearts();
         }
 
-        var catCol = h("div", { class: "col cats" }, h("div", { class: "col-head", text: "CATÉGORIES" }),
-          cats.map(function (cat) {
-            var btn = h("button", { class: "cat f" + (cat.id === current ? " current" : ""), "data-cat": cat.id, "data-key": "cat-" + cat.id,
-              onclick: function () { showChannels(cat.id); var first = channelsCol.querySelector(".channel"); if (first) focus(first); } },
-              cat.name);
-            if (cat.id === "all") return h("div", { class: "cat-wrap" }, btn);
-            return h("div", { class: "cat-wrap" }, btn, heartButton(cat, "cat-fav", "catfav-" + cat.id));
-          }));
+        var catCol = categoryColumn("live", c, current, "Toutes les chaînes", function (id) {
+          showChannels(id); var first = channelsCol.querySelector(".channel"); if (first) focus(first);
+        });
         showChannels(current);
-        if (params.jump) {
-          // Arrivée depuis une catégorie favorite : sélection directe sur la première chaîne.
-          params.jump = false;
-          var first = channelsCol.querySelector(".channel");
-          var top = S.stack[S.stack.length - 1];
-          if (first && top && top.params === params) top.focus = first.getAttribute("data-key");
-        }
+        jumpToFirst(params, channelsCol.querySelector(".channel"));
         return h("div", { class: "columns" }, catCol, channelsCol);
       });
       return page;
@@ -1744,14 +1799,18 @@
       var channels = S.favorites.filter(isLive);
       var titles = S.favorites.filter(function (f) { return !isLive(f); });
       if (!S.favorites.length && !S.favCats.length) {
-        page.appendChild(h("p", { class: "empty", text: "Votre liste est vide. Ajoutez des films et des séries avec « Ma liste », des chaînes ou des catégories de chaînes avec ♡ dans « En direct »." }));
+        page.appendChild(h("p", { class: "empty", text: "Votre liste est vide. Ajoutez des films et des séries avec « Ma liste », des chaînes avec ♡, ou une catégorie par un appui long dessus." }));
       }
-      if (S.favCats.length) {
-        page.appendChild(h("h2", { text: "Catégories de chaînes", style: "margin:1rem 0 1.4rem" }));
-        var catGrid = h("div", { class: "grid cat-grid" }, S.favCats.map(function (cat) { return favCatTile(cat, "favp-"); }));
+      var firstBlock = true;
+      ["live", "movies", "series"].forEach(function (section) {
+        var list = favCatsOf(section);
+        if (!list.length) return;
+        page.appendChild(h("h2", { text: CAT_SECTIONS[section].title, style: firstBlock ? "margin:1rem 0 1.4rem" : "margin:3rem 0 1.4rem" }));
+        firstBlock = false;
+        var catGrid = h("div", { class: "grid cat-grid" }, list.map(function (cat) { return favCatTile(cat, "favp-"); }));
         page.appendChild(catGrid);
         fillCatCounts(catGrid);
-      }
+      });
       if (channels.length) {
         page.appendChild(h("h2", { text: "Chaînes", style: S.favCats.length ? "margin:3rem 0 1.4rem" : "margin:1rem 0 1.4rem" }));
         page.appendChild(h("div", { class: "grid" }, channels.map(function (c, i) { return channelTile(channels, i, "favp-"); })));
@@ -1989,12 +2048,21 @@
     }
   }
 
+  // Arrivée depuis une catégorie favorite : sélection directe sur le premier élément.
+  function jumpToFirst(params, first) {
+    if (!params.jump) return;
+    params.jump = false;
+    var top = S.stack[S.stack.length - 1];
+    if (first && top && top.params === params) top.focus = first.getAttribute("data-key");
+  }
+
   function catalogScreen(section, title, params) {
     var page = h("div", { class: "page" }, h("h1", { class: "page-title display", text: title }));
     var body = h("div");
     page.appendChild(body);
     fill(body, catalog(section), function (c) {
-      var current = params.cat || "all";
+      var known = params.cat === "all" || c.cats.some(function (cat) { return cat.id === params.cat; });
+      var current = params.cat && known ? params.cat : "all";
       var grid = h("div", { class: "grid" });
       var head = h("div", { class: "col-head" });
       var right = h("div", { class: "catalog-body" }, head, grid);
@@ -2016,12 +2084,11 @@
         });
       }
 
-      var catCol = h("div", { class: "col cats" }, h("div", { class: "col-head", text: "CATÉGORIES" }),
-        cats.map(function (cat) {
-          return h("button", { class: "cat f" + (cat.id === current ? " current" : ""), "data-cat": cat.id, "data-key": "cat-" + cat.id,
-            onclick: function () { show(cat.id); var first = grid.querySelector(".f"); if (first) focus(first); } }, cat.name);
-        }));
+      var catCol = categoryColumn(section, c, current, "Tout", function (id) {
+        show(id); var first = grid.querySelector(".f"); if (first) focus(first);
+      });
       show(current);
+      jumpToFirst(params, grid.querySelector(".f"));
       return h("div", { class: "columns" }, catCol, right);
     });
     return page;
