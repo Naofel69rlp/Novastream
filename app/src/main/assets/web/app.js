@@ -10,6 +10,17 @@
   var IS_TV = (window.Android && window.Android.isTv) ? window.Android.isTv()
     : !(window.matchMedia && window.matchMedia("(pointer: coarse)").matches);
   document.documentElement.classList.add(IS_TV ? "tv" : "touch");
+  // Vieux moteurs web (Android des vidéoprojecteurs, Chrome < 84) : pas d'espacement « gap » dans les flexbox.
+  // On le détecte et styles.css le remplace par des marges (classe nfg).
+  (function () {
+    var box = document.createElement("div");
+    box.style.cssText = "display:flex;flex-direction:column;row-gap:1px;position:absolute;visibility:hidden";
+    box.appendChild(document.createElement("div"));
+    box.appendChild(document.createElement("div"));
+    document.documentElement.appendChild(box);
+    if (box.scrollHeight !== 1) document.documentElement.classList.add("nfg");
+    box.remove();
+  })();
   // Sur TV, les champs de texte s'éditent dans une fenêtre Android : le clavier de la page s'ouvrait mal,
   // la touche OK faisait sauter au champ suivant et on ne pouvait plus remonter.
   var NATIVE_EDIT = IS_TV && !!(window.Android && window.Android.editText);
@@ -1530,13 +1541,21 @@
         onclick: function () { setRoot("settings"); } }, icon("settings"), h("span", { class: "label" }, "Paramètres"), h("span", { class: "short" }, "Réglages")));
   }
 
+  // « ALB| Pepe - 2024 » → pastille « ALB » + titre « Pepe - 2024 » : le titre reste lisible de loin.
+  function splitTag(name) {
+    var m = /^\s*\[?([A-Za-z]{2,4})\]?\s*[|:]\s*(\S.*)$/.exec(name) || /^\s*\[([A-Za-z]{2,4})\]\s*(\S.*)$/.exec(name);
+    return m ? { tag: m[1].toUpperCase(), title: m[2] } : { tag: "", title: name };
+  }
+
   function posterCard(item, key) {
+    var t = splitTag(item.name);
     var art = h("div", { class: "art", style: "background:" + gradient(item.name) },
-      h("div", { class: "ph" }, h("span", { text: item.name })),
+      h("div", { class: "ph" }, h("span", { text: t.title })),
       item.rating ? h("div", { class: "rating", html: "<i>★</i> " + (Math.round(item.rating * 10) / 10) }) : null,
+      t.tag ? h("div", { class: "lang", text: t.tag }) : null,
       img(item.image, null, true));
     var card = h("button", { class: "poster f", "data-key": key || item.kind + "-" + item.id,
-      onclick: function () { openItem(item); } }, art, h("div", { class: "name", text: item.name }));
+      onclick: function () { openItem(item); } }, art, h("div", { class: "name", text: t.title }));
     card.__item = item;
     return card;
   }
@@ -2225,7 +2244,20 @@
       var current = params.cat && known ? params.cat : "all";
       var grid = h("div", { class: "grid" });
       var head = h("div", { class: "col-head" });
-      var right = h("div", { class: "catalog-body" }, head, grid);
+      // Titre complet de l'affiche sélectionnée, en grand : sur la grille, les noms longs sont coupés.
+      var focusLine = h("div", { class: "focus-line" });
+      var scroller = h("div", { class: "catalog-body" }, grid);
+      var right = h("div", { class: "catalog-side" }, head, focusLine, scroller);
+      grid.addEventListener("focusin", function (e) {
+        var card = e.target.closest && e.target.closest(".poster");
+        var item = card && card.__item;
+        if (!item) return;
+        var t = splitTag(item.name);
+        focusLine.innerHTML = "";
+        append(focusLine, [t.tag ? h("span", { class: "lang", text: t.tag }) : null, h("b", { text: t.title }),
+          item.year && t.title.indexOf(item.year) < 0 ? h("span", { class: "muted", text: item.year }) : null,
+          item.rating ? h("span", { class: "muted", html: "<i>★</i> " + (Math.round(item.rating * 10) / 10) }) : null]);
+      });
       var cats = [{ id: "all", name: "Tout" }].concat(c.cats);
 
       function show(catId) {
@@ -2238,7 +2270,8 @@
           h("span", { text: list.length + " titres" })]);
         lazyList(grid, list, function (item) { return posterCard(item); }, 48,
           function (item) { return item.kind + "-" + item.id; });
-        right.scrollTop = 0;
+        scroller.scrollTop = 0;
+        focusLine.innerHTML = "";
         catCol.__setCurrent(catId);
         Array.prototype.forEach.call(catCol.querySelectorAll(".cat:not(.check)"), function (b) {
           b.classList.toggle("current", b.getAttribute("data-cat") === catId);
