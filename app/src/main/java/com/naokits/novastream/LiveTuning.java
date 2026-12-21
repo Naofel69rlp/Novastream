@@ -17,6 +17,7 @@ import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy;
 import java.io.IOException;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Réglages du lecteur pour les chaînes en direct (flux IPTV en continu, le plus souvent MPEG-TS).
@@ -36,8 +37,12 @@ final class LiveTuning {
      */
     private static final int[] REBUFFER_MS = {6000, 9000, 12000};
 
-    /** Mémoire au-delà de laquelle on repart quoi qu'il arrive (garde-fou, jamais atteint en pratique). */
-    private static final long MEMORY_GUARD_BYTES = 12L * 1024 * 1024;
+    /**
+     * Mémoire au-delà de laquelle on repart quoi qu'il arrive : garde-fou contre un blocage, sous la limite du
+     * lecteur (environ 144 Mo pour une chaîne avec image). 64 Mo laissent 12 s de réserve même à 40 Mb/s (4K) ;
+     * l'ancienne valeur (12 Mo) empêchait la réserve des chaînes 4K de dépasser 6 s.
+     */
+    private static final long MEMORY_GUARD_BYTES = 64L * 1024 * 1024;
 
     /** Un flux qui ne reçoit plus rien pendant ce temps est considéré comme coupé et rouvert. */
     static final int READ_TIMEOUT_MS = 10000;
@@ -46,25 +51,56 @@ final class LiveTuning {
     private LiveTuning() {
     }
 
-    /** Gestion de la réserve pour le direct (voir {@link #REBUFFER_MS}). */
-    static final class LiveLoadControl extends DefaultLoadControl {
+    /**
+     * Films et séries : 2,5 s d'image avant de démarrer et 5 s après une coupure, comme avant la version 1.0.18
+     * (1 s et 2 s depuis, ce qui faisait saccader les films dès que le serveur ralentissait un peu). Si le même
+     * film recoupe, la réserve demandée grandit (10 s, puis 15 s) pour que la suite passe d'une traite.
+     */
+    static final int FILM_START_MS = 2500;
+    private static final int[] FILM_REBUFFER_MS = {5000, 10000, 15000};
+    /** Garde-fou mémoire des films : 15 s de réserve tiennent même pour un film 4K à 40 Mb/s. */
+    private static final long FILM_MEMORY_GUARD_BYTES = 96L * 1024 * 1024;
 
+    /** Sans nouvelle coupure pendant ce temps, on repart de la réserve normale. */
+    private static final long CALM_RESET_MS = 5 * 60 * 1000;
+
+    /** Réserve du direct. */
+    static BufferControl live() {
+        return new BufferControl(START_MS, REBUFFER_MS, MEMORY_GUARD_BYTES);
+    }
+
+    /** Réserve des films et séries. */
+    static BufferControl film() {
+        return new BufferControl(FILM_START_MS, FILM_REBUFFER_MS, FILM_MEMORY_GUARD_BYTES);
+    }
+
+    /**
+     * Gestion de la réserve d'image : réserve normale au démarrage, puis plus grande à chaque nouvelle coupure de
+     * la même vidéo (voir {@link #REBUFFER_MS} et {@link #FILM_REBUFFER_MS}).
+     */
+    static final class BufferControl extends DefaultLoadControl {
+
+        private final int[] rebufferMs;
+        private final long memoryGuardBytes;
         private volatile int stalls;
         private boolean waiting;  // fil de lecture uniquement
+        private long lastStallEndMs;  // fil de lecture uniquement
 
-        LiveLoadControl() {
+        BufferControl(int startMs, int[] rebufferMs, long memoryGuardBytes) {
             super(new DefaultAllocator(/* trimOnReset= */ true, C.DEFAULT_BUFFER_SEGMENT_SIZE),
                     /* minBufferMs= */ 50000,
                     /* maxBufferMs= */ 50000,
-                    START_MS,
-                    REBUFFER_MS[0],
+                    startMs,
+                    rebufferMs[0],
                     DEFAULT_TARGET_BUFFER_BYTES,
                     DEFAULT_PRIORITIZE_TIME_OVER_SIZE_THRESHOLDS,
                     DEFAULT_BACK_BUFFER_DURATION_MS,
                     DEFAULT_RETAIN_BACK_BUFFER_FROM_KEYFRAME);
+            this.rebufferMs = rebufferMs;
+            this.memoryGuardBytes = memoryGuardBytes;
         }
 
-        /** Nouvelle chaîne : on repart de la réserve normale. Appelé depuis l'interface. */
+        /** Nouvelle chaîne ou nouvel épisode : on repart de la réserve normale. Appelé depuis l'interface. */
         void newChannel() {
             stalls = 0;
         }
@@ -76,22 +112,27 @@ final class LiveTuning {
                 waiting = false;
             } else if (!waiting) {
                 waiting = true;
+                long now = android.os.SystemClock.elapsedRealtime();
+                if (stalls > 0 && now - lastStallEndMs > CALM_RESET_MS) stalls = 0;  // longtemps sans coupure
                 stalls++;
             }
             boolean start = decide(parameters);
-            if (start) waiting = false;
+            if (start) {
+                if (waiting) lastStallEndMs = android.os.SystemClock.elapsedRealtime();
+                waiting = false;
+            }
             return start;
         }
 
         private boolean decide(Parameters p) {
-            // Règle de base : 4 s au démarrage, 6 s après une coupure.
+            // Règle de base (réserve de démarrage, puis première valeur de rebufferMs après une coupure).
             if (!super.shouldStartPlayback(p)) return false;
             if (!p.rebuffering || p.targetLiveOffsetUs != C.TIME_UNSET) return true;
-            int level = Math.min(Math.max(stalls - 1, 0), REBUFFER_MS.length - 1);
+            int level = Math.min(Math.max(stalls - 1, 0), rebufferMs.length - 1);
             if (level == 0) return true;
             long bufferedUs = Util.getPlayoutDurationForMediaDuration(p.bufferedDurationUs, p.playbackSpeed);
-            return bufferedUs >= REBUFFER_MS[level] * 1000L
-                    || getAllocator().getTotalBytesAllocated() >= MEMORY_GUARD_BYTES;
+            return bufferedUs >= rebufferMs[level] * 1000L
+                    || getAllocator().getTotalBytesAllocated() >= memoryGuardBytes;
         }
     }
 
@@ -195,5 +236,102 @@ final class LiveTuning {
                 || c == PlaybackException.ERROR_CODE_DECODING_FAILED
                 || c == PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED
                 || c == PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED;
+    }
+
+    /** Compte les octets reçus du réseau par le lecteur (fil de chargement). */
+    static final class Meter implements TransferListener {
+
+        private final AtomicLong bytes = new AtomicLong();
+
+        long total() {
+            return bytes.get();
+        }
+
+        @Override
+        public void onTransferInitializing(DataSource source, DataSpec dataSpec, boolean isNetwork) {
+        }
+
+        @Override
+        public void onTransferStart(DataSource source, DataSpec dataSpec, boolean isNetwork) {
+        }
+
+        @Override
+        public void onBytesTransferred(DataSource source, DataSpec dataSpec, boolean isNetwork, int bytesTransferred) {
+            if (isNetwork) bytes.addAndGet(bytesTransferred);
+        }
+
+        @Override
+        public void onTransferEnd(DataSource source, DataSpec dataSpec, boolean isNetwork) {
+        }
+    }
+
+    /**
+     * Compare, seconde par seconde, le débit reçu et le débit que demande la chaîne (octets reçus pour chaque
+     * seconde de vidéo chargée), pour expliquer à l'écran pourquoi une chaîne charge.
+     */
+    static final class Diagnosis {
+
+        private static final int SIZE = 30;  // 30 s d'historique
+        private final long[] timeMs = new long[SIZE];
+        private final long[] bytes = new long[SIZE];
+        private final long[] loadedMs = new long[SIZE];
+        private int count;
+        private int last = -1;
+
+        void reset() {
+            count = 0;
+            last = -1;
+        }
+
+        /** Une mesure : heure (ms), octets reçus depuis le début (cumul), position chargée dans la vidéo (ms). */
+        void add(long nowMs, long totalBytes, long bufferedPositionMs) {
+            // Reconnexion ou changement de chaîne : la position chargée repart de zéro, on oublie l'historique.
+            if (count > 0 && bufferedPositionMs + 1000 < loadedMs[last]) reset();
+            last = (last + 1) % SIZE;
+            timeMs[last] = nowMs;
+            bytes[last] = totalBytes;
+            loadedMs[last] = bufferedPositionMs;
+            if (count < SIZE) count++;
+        }
+
+        private int back(int steps) {
+            return ((last - steps) % SIZE + SIZE) % SIZE;
+        }
+
+        /** Débit reçu sur les {@code seconds} dernières secondes, en Mb/s ; -1 sans assez de mesures. */
+        double receivedMbps(int seconds) {
+            int steps = Math.min(seconds, count - 1);
+            if (steps < 3) return -1;
+            int first = back(steps);
+            long dt = timeMs[last] - timeMs[first];
+            if (dt <= 0) return -1;
+            return (bytes[last] - bytes[first]) * 8.0 / dt / 1000.0;
+        }
+
+        /** Débit que demande la chaîne, en Mb/s (sur tout l'historique) ; -1 si pas encore assez de vidéo. */
+        double neededMbps() {
+            if (count < 2) return -1;
+            int first = back(count - 1);
+            long media = loadedMs[last] - loadedMs[first];
+            if (media < 5000) return -1;
+            return (bytes[last] - bytes[first]) * 8.0 / media / 1000.0;
+        }
+
+        /** Texte à afficher pendant un chargement qui dure, ou null si on ne sait rien de sûr. */
+        String explain() {
+            double got = receivedMbps(6);
+            if (got < 0) return null;
+            if (got < 0.2) {
+                return "La chaîne n'envoie plus rien pour l'instant. Elle reprendra toute seule dès que son serveur répond.";
+            }
+            double need = neededMbps();
+            if (need > 0 && got < need * 0.9) {
+                return String.format(java.util.Locale.FRANCE,
+                        "Débit trop faible pour cette chaîne : %.1f Mb/s reçus, elle en demande environ %.1f. "
+                                + "Ça vient du Wi-Fi de la TV ou du serveur de l'abonnement. "
+                                + "La version HD de la chaîne demande beaucoup moins.", got, need);
+            }
+            return null;
+        }
     }
 }

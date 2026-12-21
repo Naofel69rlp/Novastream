@@ -517,14 +517,16 @@
     } else if (VIA_APP && !S.fresh[section]) {
       p = loadCatalog(section, true).then(function (data) {
         if (!data.items.length) throw new Error("copie vide");
-        refreshLater(section);
+        // Copie assez récente : pas de nouveau téléchargement (voir REFRESH_EVERY_MS).
+        if (Date.now() - (store.get("refreshedAt", {})[section] || 0) < REFRESH_EVERY_MS) S.fresh[section] = true;
+        else refreshLater(section);
         return data;
       }).catch(function () {
         S.fresh[section] = true;
-        return loadCatalog(section, false);
+        return loadCatalog(section, false).then(markRefreshed(section));
       });
     } else {
-      p = loadCatalog(section, false);
+      p = loadCatalog(section, false).then(markRefreshed(section));
     }
     S.catalogs[section] = p.then(function (data) { S.catalogs[section] = data; return data; },
       function (err) { delete S.catalogs[section]; throw err; });
@@ -534,6 +536,22 @@
   // Mises à jour en arrière-plan, une liste à la fois, après l'affichage du premier écran.
   // Jamais pendant une vidéo : ces listes pèsent souvent des dizaines de Mo et prendraient le débit et le
   // processeur de la TV à la chaîne en cours. Celle en cours est annulée, puis reprise au retour au menu.
+  // Une liste n'est retéléchargée qu'au plus une fois toutes les 6 heures : la télécharger puis la relire (souvent
+  // des dizaines de Mo) occupe le réseau et le processeur de la TV pendant de longues secondes, ce qui rendait les
+  // menus et le lancement des vidéos moins fluides à chaque démarrage. « Recharger le catalogue » force la mise à jour.
+  var REFRESH_EVERY_MS = 6 * 3600 * 1000;
+
+  function markRefreshed(section) {
+    return function (data) {
+      if (!S.demo && data.items.length) {
+        var at = store.get("refreshedAt", {});
+        at[section] = Date.now();
+        store.set("refreshedAt", at);
+      }
+      return data;
+    };
+  }
+
   var refreshQueue = [], refreshing = false, refreshCtl = null, watching = false;
 
   function refreshLater(section) {
@@ -553,6 +571,7 @@
     loadCatalog(section, false, ctl && ctl.signal).then(function (data) {
       if (session !== S.session) return;
       S.fresh[section] = true;
+      markRefreshed(section)(data);
       if (data.items.length) S.catalogs[section] = data;
     }, function () {
       // Annulée parce qu'une vidéo démarre : on la refera. Serveur indisponible : on garde la copie.
@@ -600,13 +619,20 @@
     return p;
   }
 
-  var prefetchTimer = null;
+  // Préchargement discret : une seule fiche à la fois, et seulement quand la sélection reste posée un moment.
+  // Les fiches de séries (tous les épisodes) sont lourdes à lire : les précharger à chaque affiche survolée
+  // faisait accrocher le défilement de la grille sur la TV.
+  var prefetchTimer = null, prefetching = false;
 
   function prefetchDetail(el) {
     clearTimeout(prefetchTimer);
     var item = el && el.__item;
     if (!item || S.demo || (item.kind !== "movie" && item.kind !== "series")) return;
-    prefetchTimer = setTimeout(function () { detailInfo(item).catch(function () {}); }, 450);
+    prefetchTimer = setTimeout(function () {
+      if (prefetching || watching) return;
+      prefetching = true;
+      detailInfo(item).catch(function () {}).then(function () { prefetching = false; });
+    }, item.kind === "series" ? 1200 : 700);
   }
 
   function isFavorite(item) {
@@ -2305,6 +2331,7 @@
     store.remove("creds");
     store.remove("demo");
     store.remove("user");
+    store.remove("refreshedAt");
     store.remove("hiddenCats");  // les catégories supprimées reviennent seulement après une déconnexion
     if (window.Android && window.Android.clearCatalogCache) window.Android.clearCatalogCache();
     S.user = null;

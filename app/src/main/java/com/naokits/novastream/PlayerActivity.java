@@ -14,6 +14,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -73,15 +74,6 @@ public class PlayerActivity extends Activity {
     static final String EXTRA_DUB = "dub";
     static final String EXTRA_FIRST_NUMBER = "firstNumber";
 
-    /**
-     * Films et séries : la vidéo part dès 1 s d'image en réserve (2,5 s par défaut), et 2 s après une coupure
-     * (5 s par défaut) ; ils se téléchargent plus vite qu'ils ne se lisent, la réserve grossit ensuite jusqu'à 50 s.
-     * Les chaînes en direct ont leurs propres réglages (voir {@link LiveTuning}).
-     */
-    private static final int START_BUFFER_MS = 1000;
-    private static final int REBUFFER_MS = 2000;
-    private static final int MAX_BUFFER_MS = 50000;
-
     /** Reconnexions automatiques d'affilée d'une chaîne (sans image entre deux) avant d'afficher l'erreur. */
     private static final int LIVE_MAX_RECONNECTS = 6;
 
@@ -100,7 +92,11 @@ public class PlayerActivity extends Activity {
     private int uaTries;
     private int liveReconnects;
     private boolean livePlayed;  // la chaîne en cours a déjà affiché de l'image
-    private LiveTuning.LiveLoadControl liveLoad;
+    private LiveTuning.BufferControl bufferControl;
+    private final LiveTuning.Meter liveMeter = new LiveTuning.Meter();
+    private final LiveTuning.Diagnosis liveDiag = new LiveTuning.Diagnosis();
+    private int bufferingSeconds;
+    private long lastHintMs = -120000;
     private WifiManager.WifiLock wifiLock;
     private final Runnable liveReconnect = () -> {
         if (player == null) return;
@@ -282,25 +278,24 @@ public class PlayerActivity extends Activity {
                 .setAllowCrossProtocolRedirects(true)
                 .setConnectTimeoutMs(live ? LiveTuning.CONNECT_TIMEOUT_MS : 15000)
                 .setReadTimeoutMs(live ? LiveTuning.READ_TIMEOUT_MS : 30000);
+        if (live) http.setTransferListener(liveMeter);  // débit reçu, pour expliquer un chargement à l'écran
         // Chaînes en MPEG-TS : l'image démarre sur la première image complète reçue, sans attendre
         // la prochaine image clé « IDR » (souvent plusieurs secondes plus loin sur les flux IPTV).
-        DefaultExtractorsFactory extractors = new DefaultExtractorsFactory()
-                .setTsExtractorFlags(DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES);
+        // Pas pour les films et séries : ils démarrent proprement sur une image clé (pas de blocs gris).
+        DefaultExtractorsFactory extractors = new DefaultExtractorsFactory();
+        if (live) extractors.setTsExtractorFlags(DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES);
         DataSource.Factory data = new DefaultDataSource.Factory(this, http);
         DefaultMediaSourceFactory sources;
-        DefaultLoadControl loadControl;
         if (live) {
             // Chaîne en flux continu (.ts) : une fermeture par le serveur n'est pas la fin du programme.
             if (!isHls(urls[index])) data = LiveTuning.EndlessDataSource.factory(data);
             sources = new DefaultMediaSourceFactory(data, extractors).setLoadErrorHandlingPolicy(new LiveTuning.ErrorPolicy());
-            liveLoad = new LiveTuning.LiveLoadControl();
-            loadControl = liveLoad;
+            bufferControl = LiveTuning.live();
         } else {
             sources = new DefaultMediaSourceFactory(data, extractors);
-            loadControl = new DefaultLoadControl.Builder()
-                    .setBufferDurationsMs(MAX_BUFFER_MS, MAX_BUFFER_MS, START_BUFFER_MS, REBUFFER_MS)
-                    .build();
+            bufferControl = LiveTuning.film();
         }
+        DefaultLoadControl loadControl = bufferControl;
         // Si le décodeur matériel principal refuse le flux, on essaie le suivant au lieu d'échouer.
         DefaultRenderersFactory renderers = new DefaultRenderersFactory(this).setEnableDecoderFallback(true);
         player = new ExoPlayer.Builder(this, renderers)
@@ -367,7 +362,9 @@ public class PlayerActivity extends Activity {
                 liveReconnects = 0;
                 livePlayed = false;
                 handler.removeCallbacks(liveReconnect);
-                if (liveLoad != null) liveLoad.newChannel();
+                if (bufferControl != null) bufferControl.newChannel();
+                liveDiag.reset();
+                bufferingSeconds = 0;
                 if (dubber != null && dubber.isActive()) {
                     dubber.stop();
                     dubPending = true;
@@ -451,12 +448,36 @@ public class PlayerActivity extends Activity {
         return true;
     }
 
+    /**
+     * Direct : une mesure par seconde (débit reçu, vidéo chargée). Si la chaîne charge depuis 4 s, on affiche
+     * pourquoi (débit trop faible pour la chaîne, ou serveur qui n'envoie plus rien), au plus une fois par minute.
+     */
+    private final Runnable liveTick = new Runnable() {
+        @Override
+        public void run() {
+            if (player == null) return;
+            long now = SystemClock.elapsedRealtime();
+            liveDiag.add(now, liveMeter.total(), player.getBufferedPosition());
+            boolean stalled = livePlayed && player.getPlayWhenReady()
+                    && player.getPlaybackState() == Player.STATE_BUFFERING;
+            bufferingSeconds = stalled ? bufferingSeconds + 1 : 0;
+            if (bufferingSeconds == 4 && now - lastHintMs > 60000) {
+                String why = liveDiag.explain();
+                if (why != null) {
+                    lastHintMs = now;
+                    showDubInfo(why);
+                }
+            }
+            handler.postDelayed(this, 1000);
+        }
+    };
+
     private static boolean isHls(String url) {
         return url != null && url.toLowerCase(Locale.ROOT).contains(".m3u8");
     }
 
     /**
-     * Garde le Wi-Fi en mode « faible latence » (Android 10+) ou « haute performance » tant que le lecteur est à
+     * Garde le Wi-Fi en mode « haute performance » (« faible latence » sur Android 14+) tant que le lecteur est à
      * l'écran : sans ça, la TV peut mettre sa carte Wi-Fi en économie d'énergie entre deux paquets, ce qui
      * provoque de petites pertes de débit. Sans effet sur une TV branchée en câble Ethernet.
      */
@@ -469,8 +490,9 @@ public class PlayerActivity extends Activity {
             if (wifiLock == null) {
                 WifiManager wifi = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
                 if (wifi == null) return;
+                // « Haute performance », comme le verrou d'ExoPlayer (mode obsolète à partir d'Android 14).
                 @SuppressWarnings("deprecation")
-                int mode = Build.VERSION.SDK_INT >= 29 ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                int mode = Build.VERSION.SDK_INT >= 34 ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
                         : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
                 wifiLock = wifi.createWifiLock(mode, "NaoStream:lecture");
                 wifiLock.setReferenceCounted(false);
@@ -902,6 +924,7 @@ public class PlayerActivity extends Activity {
     protected void onStop() {
         super.onStop();
         if (player != null) player.pause();
+        handler.removeCallbacks(liveTick);
         holdWifi(false);
     }
 
@@ -909,6 +932,10 @@ public class PlayerActivity extends Activity {
     protected void onStart() {
         super.onStart();
         holdWifi(true);
+        if (live) {
+            handler.removeCallbacks(liveTick);
+            handler.postDelayed(liveTick, 1000);
+        }
         if (player != null && errorPanel.getVisibility() != View.VISIBLE) player.play();
     }
 
