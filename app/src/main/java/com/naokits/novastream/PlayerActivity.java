@@ -116,6 +116,8 @@ public class PlayerActivity extends Activity {
     private View filmPanel;
     private ProgressRing filmRing;
     private boolean dubPending;
+    /** Sous-titres IA demandés par le réglage « sur tous les films » (et pas à la main). */
+    private boolean dubAutomatic;
     private LinearLayout errorPanel;
     private TextView errorText;
     private String[] urls;
@@ -310,7 +312,9 @@ public class PlayerActivity extends Activity {
             public void onProgress(int film, int passage) {
                 if (passage >= 0) {
                     prepRing.setPercent(passage);
-                    prepText.setText("Ce passage : " + passage + " %   ·   film entier : " + Math.max(0, film) + " %\n"
+                    prepText.setText(dubber.preparingWholeFilm()
+                            ? "Film entier : " + Math.max(0, film) + " %\nLe film démarre dès que tous les sous-titres sont prêts."
+                            : "Ce passage : " + passage + " %   ·   film entier : " + Math.max(0, film) + " %\n"
                             + "La lecture reprend dès que ce passage est prêt.");
                     prepPanel.setVisibility(View.VISIBLE);
                     filmPanel.setVisibility(View.GONE);
@@ -332,7 +336,7 @@ public class PlayerActivity extends Activity {
             }
         });
         dubPending = !live && intent.getBooleanExtra(EXTRA_DUB, false);
-        if (dubPending) showDubInfo("Sous-titres français demandés : démarrage dès que la vidéo commence…");
+        dubAutomatic = dubPending;
 
         // Préférences choisies dans Paramètres.
         resizeIndex = Math.max(0, java.util.Arrays.asList(RESIZE_KEYS).indexOf(intent.getStringExtra(EXTRA_RESIZE)));
@@ -425,7 +429,7 @@ public class PlayerActivity extends Activity {
                     uaTries = 0;
                     if (dubPending) {
                         dubPending = false;
-                        startDub();
+                        startDub(dubAutomatic);
                     }
                 }
             }
@@ -595,7 +599,7 @@ public class PlayerActivity extends Activity {
                     else if (which == 1) chooseTrack(C.TRACK_TYPE_TEXT);
                     else if (which == 2) chooseResize();
                     else if (dubber.isActive()) dubber.stop();
-                    else startDub();
+                    else startDub(false);
                 })
                 .show();
     }
@@ -611,19 +615,31 @@ public class PlayerActivity extends Activity {
     }
 
     /** Lance la voix française sur la vidéo en cours, dans la langue de la piste audio choisie. */
-    private void startDub() {
+    private void startDub(boolean automatic) {
         String lang = null;
+        boolean frenchSubs = false;
         for (Tracks.Group g : player.getCurrentTracks().getGroups()) {
+            if (g.getType() == C.TRACK_TYPE_TEXT) {
+                for (int i = 0; i < g.length; i++) {
+                    String l = g.getTrackFormat(i).language;
+                    if (l != null && (l.startsWith("fr") || l.startsWith("fre"))) frenchSubs = true;
+                }
+            }
             if (g.getType() != C.TRACK_TYPE_AUDIO) continue;
             for (int i = 0; i < g.length; i++) {
                 if (g.isTrackSelected(i)) lang = g.getTrackFormat(i).language;
             }
         }
+        // Réglage automatique : le fichier a déjà ses sous-titres français, inutile de faire attendre.
+        if (automatic && frenchSubs) {
+            showDubInfo("Ce film a déjà des sous-titres français (bouton « Langue · Sous-titres · Format »).");
+            return;
+        }
         // Les étiquettes de langue des fichiers IPTV sont souvent fausses : on laisse l'IA détecter la langue
         // et on ne passe jamais un « fr » douteux, sinon le doublage serait sauté sans rien dire.
         if (lang != null && (lang.startsWith("fr") || lang.equals("und") || lang.isEmpty())) lang = null;
-        dubber.start(urls[player.getCurrentMediaItemIndex()], lang);
-        if (dubber.isActive()) showDubInfo("Sous-titres français activés : préparation de tout le film, en commençant par ce passage.");
+        dubber.start(urls[player.getCurrentMediaItemIndex()], lang, automatic);
+        if (dubber.isActive()) showDubInfo("Sous-titres français : préparation de tout le film, puis il se lit sans interruption.");
     }
 
     private void chooseResize() {

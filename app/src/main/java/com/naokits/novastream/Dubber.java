@@ -1,7 +1,6 @@
 package com.naokits.novastream;
 
 import android.content.Context;
-import android.content.SharedPreferences;
 import android.media.AudioFormat;
 import android.media.MediaCodec;
 import android.media.MediaExtractor;
@@ -32,8 +31,10 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -59,9 +60,6 @@ final class Dubber {
         void onInfo(String message);
     }
 
-    static final String PREFS = "novastream";
-    static final String KEY_OPENAI = "openai";
-
     private static final long CHUNK_MS = 180_000;
     private static final int RATE = 16_000;
 
@@ -81,6 +79,17 @@ final class Dubber {
     private boolean waiting;
     private boolean announcedAll;
     private Thread worker;
+    private final List<Thread> helpers = new ArrayList<>();
+    /** Numéro de la séance : les fils d'une séance arrêtée s'arrêtent d'eux-mêmes. */
+    private volatile int session;
+    /** Morceaux dont le son est extrait et en cours de traduction. */
+    private final Set<Long> pending = new HashSet<>();
+    /** Vrai une fois tout le film prêt : la lecture a démarré et ne s'arrête plus pour les sous-titres. */
+    private volatile boolean released;
+    /** Morceaux où l'IA a entendu du français / une autre langue. */
+    private volatile int frenchChunks, otherChunks;
+    /** Vrai si les sous-titres ont été demandés automatiquement (réglage « sur tous les films »). */
+    private boolean automatic;
     /** Morceau en préparation et son avancement (0 à 1). */
     private volatile long working = -1;
     private volatile double workProgress;
@@ -94,33 +103,37 @@ final class Dubber {
         this.listener = listener;
     }
 
-    static String key(Context ctx) {
-        return ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_OPENAI, "");
-    }
-
-    static void saveKey(Context ctx, String key) {
-        SharedPreferences.Editor e = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit();
-        if (key == null || key.trim().isEmpty()) e.remove(KEY_OPENAI);
-        else e.putString(KEY_OPENAI, key.trim());
-        e.apply();
-    }
-
     boolean isActive() {
         return active;
     }
 
-    /** Démarre les sous-titres français pour l'adresse en cours de lecture. */
-    void start(String url, String audioLang) {
+    /** Vrai tant que le film entier se prépare avant de démarrer. */
+    boolean preparingWholeFilm() {
+        return active && !released;
+    }
+
+    /**
+     * Démarre les sous-titres français pour l'adresse en cours de lecture. Tout le film est préparé d'abord (la
+     * lecture attend, avec le cercle), puis il se lit sans interruption. automatic : demandé par le réglage
+     * « sur tous les films » ; un film qui s'avère déjà en français démarre alors tout de suite, sans sous-titres.
+     */
+    void start(String url, String audioLang, boolean automatic) {
         stop();
-        if (key(ctx).isEmpty()) {
-            listener.onFatal("Ajoutez d'abord votre clé OpenAI dans Paramètres › Sous-titres français (IA).");
+        if (!AiKeys.any(ctx)) {
+            listener.onFatal("Aucune clé IA : ajoutez-en une dans Paramètres › Sous-titres français (IA).");
             return;
         }
+        this.automatic = automatic;
+        released = false;
+        frenchChunks = 0;
+        otherChunks = 0;
+        session++;
         this.url = url;
         this.audioLang = audioLang;
         synchronized (lines) {
             lines.clear();
             ready.clear();
+            pending.clear();
         }
         active = true;
         announcedAll = false;
@@ -138,6 +151,8 @@ final class Dubber {
         main.removeCallbacks(tick);
         if (worker != null) worker.interrupt();
         worker = null;
+        for (Thread t : helpers) t.interrupt();
+        helpers.clear();
         subtitleView.setVisibility(View.GONE);
         if (waiting && player != null) player.play();
         waiting = false;
@@ -178,12 +193,23 @@ final class Dubber {
             }
         }
 
+        if (!released) {
+            // Tout le film d'abord : la lecture attend que chaque morceau soit prêt.
+            // Durée inconnue (flux sans fin connue) : on revient au passage par passage.
+            if (total <= 0 || readyCount >= total) {
+                released = true;
+                chunkReady = chunkReady || total > 0;
+            } else {
+                chunkReady = false;
+            }
+        }
         if (!chunkReady) {
             if (player.isPlaying()) {
                 player.pause();
                 waiting = true;
             }
-            int passage = working == chunk ? (int) Math.floor(workProgress * 100) : 0;
+            int passage = !released ? Math.max(film, 0)
+                    : working == chunk ? (int) Math.floor(workProgress * 100) : 0;
             listener.onProgress(Math.max(film, 0), passage);
         } else {
             if (waiting) {
@@ -218,20 +244,29 @@ final class Dubber {
         long total = chunkCount();
         long current = position / CHUNK_MS;
         synchronized (lines) {
-            if (total <= 0) return ready.contains(current) ? -1 : current;
+            if (total <= 0) return ready.contains(current) || pending.contains(current) ? -1 : current;
             for (long i = 0; i < total; i++) {
                 long c = (current + i) % total;
-                if (!ready.contains(c)) return c;
+                if (!ready.contains(c) && !pending.contains(c)) return c;
             }
         }
         return -1;
     }
 
+    private boolean alive(int mine) {
+        return active && mine == session;
+    }
+
+    /**
+     * Un seul fil lit le son du film, morceau après morceau (une seule connexion au serveur IPTV), et plusieurs
+     * fils l'envoient à l'IA en même temps : la traduction suit le rythme de l'extraction.
+     */
     private void work() {
+        final int mine = session;
         // Morceaux déjà traduits lors d'une séance précédente.
         long known = 0;
-        while (active && duration <= 0 && known++ < 50) sleep(200);
-        for (long c = 0; active && c < Math.max(chunkCount(), 1); c++) {
+        while (alive(mine) && duration <= 0 && known++ < 50) sleep(200);
+        for (long c = 0; alive(mine) && c < Math.max(chunkCount(), 1); c++) {
             try {
                 File cache = cacheFile(c);
                 if (cache.exists()) load(c, new JSONArray(readText(cache)));
@@ -239,8 +274,16 @@ final class Dubber {
                 // Cache illisible : le morceau sera refait.
             }
         }
+        final java.util.concurrent.LinkedBlockingQueue<Object[]> queue = new java.util.concurrent.LinkedBlockingQueue<>(3);
+        synchronized (helpers) {
+            for (int i = 0; i < 3; i++) {
+                Thread t = new Thread(() -> translateLoop(mine, queue), "sous-titres-ia-" + i);
+                helpers.add(t);
+                t.start();
+            }
+        }
         int failures = 0;
-        while (active) {
+        while (alive(mine)) {
             long todo = nextChunk();
             if (todo < 0) {
                 sleep(1000);
@@ -249,17 +292,29 @@ final class Dubber {
             try {
                 working = todo;
                 workProgress = 0;
-                prepare(todo);
+                byte[] wav = extractWav(todo * CHUNK_MS * 1000, (todo + 1) * CHUNK_MS * 1000);
                 failures = 0;
+                if (wav == null) {
+                    // Après la fin réelle du film : rien à dire.
+                    writeText(cacheFile(todo), "[]");
+                    load(todo, new JSONArray());
+                    continue;
+                }
+                synchronized (lines) {
+                    pending.add(todo);
+                }
+                while (alive(mine) && !queue.offer(new Object[]{todo, wav}, 500, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                    // Les fils de l'IA sont occupés : on attend une place.
+                }
             } catch (FatalException e) {
                 fail(e.getMessage());
                 return;
             } catch (SwitchException e) {
                 // L'utilisateur a sauté ailleurs dans le film : on prépare d'abord ce passage-là.
             } catch (Exception e) {
-                if (!active) return;
+                if (!alive(mine)) return;
                 if (++failures >= 4) {
-                    fail("La préparation a échoué : " + e.getMessage());
+                    fail("La lecture du son a échoué : " + e.getMessage());
                     return;
                 }
                 sleep(3000);
@@ -269,21 +324,58 @@ final class Dubber {
         }
     }
 
-    private void prepare(long chunk) throws Exception {
-        File cache = cacheFile(chunk);
-        JSONArray result;
-        if (cache.exists()) {
-            result = new JSONArray(readText(cache));
-        } else {
-            byte[] wav = extractWav(chunk * CHUNK_MS * 1000, (chunk + 1) * CHUNK_MS * 1000);
-            workProgress = 0.6;
-            JSONObject transcript = wav == null ? null : transcribe(wav);
-            workProgress = 0.85;
-            result = transcript == null ? new JSONArray() : translate(transcript, chunk * CHUNK_MS);
-            workProgress = 1;
-            writeText(cache, result.toString());
+    /** Fil de l'IA : prend un morceau extrait, le fait sous-titrer, le garde en cache. */
+    private void translateLoop(int mine, java.util.concurrent.LinkedBlockingQueue<Object[]> queue) {
+        while (alive(mine)) {
+            Object[] job;
+            try {
+                job = queue.poll(500, java.util.concurrent.TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                return;
+            }
+            if (job == null) continue;
+            long chunk = (Long) job[0];
+            byte[] wav = (byte[]) job[1];
+            int failures = 0;
+            while (alive(mine)) {
+                try {
+                    JSONArray result = subtitles(wav, chunk * CHUNK_MS);
+                    if (!alive(mine)) return;
+                    writeText(cacheFile(chunk), result.toString());
+                    load(chunk, result);
+                    break;
+                } catch (FatalException e) {
+                    if (alive(mine)) fail(e.getMessage());
+                    return;
+                } catch (Exception e) {
+                    if (!alive(mine)) return;
+                    if (++failures >= 4) {
+                        fail("La traduction a échoué : " + e.getMessage());
+                        return;
+                    }
+                    sleep(4000L * failures);
+                }
+            }
+            synchronized (lines) {
+                pending.remove(chunk);
+            }
+            checkFrench(mine);
         }
-        load(chunk, result);
+    }
+
+    /**
+     * Réglage automatique : si l'IA entend du français sur les premiers morceaux, le film n'a pas besoin de
+     * sous-titres. On arrête et la lecture démarre tout de suite.
+     */
+    private void checkFrench(int mine) {
+        if (!automatic || released || !alive(mine)) return;
+        if (frenchChunks >= 2 && frenchChunks > otherChunks * 3) {
+            main.post(() -> {
+                if (!alive(mine)) return;
+                stop();
+                listener.onInfo("Ce film est en français : pas besoin de sous-titres, la lecture démarre.");
+            });
+        }
     }
 
     private void load(long chunk, JSONArray result) throws JSONException {
@@ -482,20 +574,235 @@ final class Dubber {
         return out;
     }
 
-    // ---------------------------------------------------------------- OpenAI
+    // ---------------------------------------------------------------- IA (Gemini, Groq, Mistral, OpenRouter, OpenAI)
 
-    /** Transcription Whisper avec les horaires de chaque phrase. */
-    private JSONObject transcribe(byte[] wav) throws Exception {
+    private static final String TRANSLATOR = "Tu es sous-titreur professionnel. Traduis chaque réplique de film en "
+            + "français naturel et concis, en gardant le sens et le ton, tutoiement/vouvoiement cohérents. Les répliques "
+            + "se suivent : sers-toi du contexte. Réponds uniquement en JSON : {\"lines\": [{\"i\": numéro, \"t\": \"traduction\"}]} "
+            + "avec une entrée pour chaque numéro reçu.";
+
+    private static final String LISTENER = "Tâche : transcrire PUIS TRADUIRE EN FRANÇAIS. Tu es sous-titreur professionnel. "
+            + "Écoute cet extrait audio de film. Pour chaque réplique parlée, donne le moment exact où elle commence et "
+            + "finit (en secondes depuis le début de l'extrait, avec les dixièmes) et sa traduction EN FRANÇAIS naturel et "
+            + "concis (jamais dans la langue d'origine ; si on parle déjà français, recopie la réplique). Donne toutes les "
+            + "répliques jusqu'à la fin de l'extrait, même si une phrase est répétée. Ignore musique, chansons et bruits. "
+            + "Réponds uniquement en JSON : {\"language\": \"code de la langue parlée (en, fr, it…)\", "
+            + "\"lines\": [{\"s\": début, \"e\": fin, \"t\": \"traduction\"}]}";
+
+    /** Un appel à l'IA avec une clé et un modèle donnés. */
+    private interface Request {
+        String run(String key, String model, AiKeys.Provider provider) throws Exception;
+    }
+
+    /** Refus du fournisseur pour cette clé ou ce modèle : on passe au suivant. */
+    private static final class KeyException extends IOException {
+        final int code;
+        final long retryMs;
+
+        KeyException(int code, long retryMs, String message) {
+            super(message);
+            this.code = code;
+            this.retryMs = retryMs;
+        }
+    }
+
+    /**
+     * Essaie la clé choisie. Renvoie null si elle doit laisser la place à une autre (limite atteinte, clé refusée,
+     * modèle saturé ou disparu) ; les autres erreurs remontent.
+     */
+    private String attempt(AiKeys.Pick pick, Request request) throws Exception {
+        try {
+            return request.run(AiKeys.secret(pick.key), pick.model, pick.provider);
+        } catch (KeyException e) {
+            long now = System.currentTimeMillis();
+            if (e.code == 401 || e.code == 403) AiKeys.refuse(pick.key);
+            else if (e.code == 404) AiKeys.limited(pick.key, pick.model, now + 24 * 3_600_000L);
+            else AiKeys.limited(pick.key, pick.model, now + Math.max(e.retryMs, 5_000));
+            return null;
+        }
+    }
+
+    private boolean toldWait;
+
+    /** Toutes les clés sont à leur limite : on attend la première libérée, en le disant une fois à l'écran. */
+    private void waitFor(long until) throws IOException {
+        long wait = until - System.currentTimeMillis();
+        if (!toldWait && wait > 20_000) {
+            toldWait = true;
+            String at = new java.text.SimpleDateFormat("HH:mm", Locale.FRANCE).format(new java.util.Date(until));
+            main.post(() -> listener.onInfo("Limite gratuite atteinte sur toutes les clés IA : reprise vers " + at + "."));
+        }
+        if (!active) throw new IOException("arrêt");
+        sleep(Math.max(500, Math.min(wait, 2_000)));
+    }
+
+    /**
+     * Sous-titres français d'un morceau : [{s, e, t}] en ms absolues. Gemini écoute et traduit en un seul appel ;
+     * sinon (pas de clé Gemini, ou toutes à leur limite) Whisper/Voxtral transcrit puis un modèle de texte traduit.
+     */
+    private JSONArray subtitles(byte[] wav, long offsetMs) throws Exception {
+        while (true) {
+            if (!active) throw new IOException("arrêt");
+            AiKeys.Pick audio = AiKeys.pick(ctx, AiKeys.AUDIO);
+            if (audio.key != null) {
+                String text = attempt(audio, (key, model, p) -> geminiAudio(key, model, wav));
+                if (text != null) {
+                    toldWait = false;
+                    return fromGemini(text, offsetMs);
+                }
+                continue;
+            }
+            AiKeys.Pick speech = AiKeys.pick(ctx, AiKeys.SPEECH);
+            if (speech.key != null) {
+                String text = attempt(speech, (key, model, p) -> transcribe(key, model, p, wav));
+                if (text != null) {
+                    toldWait = false;
+                    return translate(new JSONObject(text), offsetMs);
+                }
+                continue;
+            }
+            if (audio.none && speech.none) {
+                throw new FatalException("Aucune clé IA ne permet d'écouter le film (il faut une clé Gemini, Groq ou Mistral).");
+            }
+            long until = Math.min(audio.none ? Long.MAX_VALUE : audio.waitUntil, speech.none ? Long.MAX_VALUE : speech.waitUntil);
+            waitFor(until);
+        }
+    }
+
+    /** Appel de texte (traduction) avec la première clé libre. */
+    private String chat(String system, String user) throws Exception {
+        while (true) {
+            if (!active) throw new IOException("arrêt");
+            AiKeys.Pick pick = AiKeys.pick(ctx, AiKeys.CHAT);
+            if (pick.none) throw new FatalException("Aucune clé IA ne permet de traduire.");
+            if (pick.key == null) {
+                waitFor(pick.waitUntil);
+                continue;
+            }
+            String text = attempt(pick, (key, model, p) -> p == AiKeys.GEMINI ? geminiText(key, model, system, user)
+                    : openAiChat(key, model, p, system, user));
+            if (text != null) return text;
+        }
+    }
+
+    // ---- Gemini
+
+    private String geminiAudio(String key, String model, byte[] wav) throws Exception {
+        JSONObject body = new JSONObject()
+                .put("contents", new JSONArray().put(new JSONObject().put("parts", new JSONArray()
+                        .put(new JSONObject().put("inline_data", new JSONObject().put("mime_type", "audio/wav")
+                                .put("data", android.util.Base64.encodeToString(wav, android.util.Base64.NO_WRAP))))
+                        .put(new JSONObject().put("text", LISTENER)))))
+                .put("generationConfig", new JSONObject().put("responseMimeType", "application/json")
+                        .put("temperature", 0.2).put("maxOutputTokens", 16384));
+        return gemini(key, model, body);
+    }
+
+    private String geminiText(String key, String model, String system, String user) throws Exception {
+        JSONObject body = new JSONObject()
+                .put("systemInstruction", new JSONObject().put("parts", new JSONArray().put(new JSONObject().put("text", system))))
+                .put("contents", new JSONArray().put(new JSONObject().put("role", "user")
+                        .put("parts", new JSONArray().put(new JSONObject().put("text", user)))))
+                .put("generationConfig", new JSONObject().put("responseMimeType", "application/json").put("temperature", 0.2));
+        return gemini(key, model, body);
+    }
+
+    private String gemini(String key, String model, JSONObject body) throws Exception {
+        Map<String, String> headers = new HashMap<>();
+        headers.put("x-goog-api-key", key);
+        String res = post(AiKeys.GEMINI.base + "/models/" + model + ":generateContent", "application/json",
+                body.toString().getBytes(StandardCharsets.UTF_8), headers);
+        JSONArray candidates = new JSONObject(res).optJSONArray("candidates");
+        if (candidates == null || candidates.length() == 0) throw new IOException("réponse vide de Gemini");
+        JSONObject content = candidates.getJSONObject(0).optJSONObject("content");
+        JSONArray parts = content == null ? null : content.optJSONArray("parts");
+        StringBuilder text = new StringBuilder();
+        if (parts != null) {
+            for (int i = 0; i < parts.length(); i++) {
+                JSONObject part = parts.getJSONObject(i);
+                if (!part.optBoolean("thought", false)) text.append(part.optString("text", ""));
+            }
+        }
+        if (text.length() == 0) throw new IOException("réponse vide de Gemini");
+        return text.toString();
+    }
+
+    /** Réponse de Gemini → sous-titres en ms absolues. */
+    private JSONArray fromGemini(String text, long offsetMs) throws Exception {
+        String json = text.trim();
+        JSONArray items;
+        String language = "";
+        if (json.startsWith("[")) {
+            items = new JSONArray(json.substring(0, json.lastIndexOf(']') + 1));
+        } else {
+            int a = json.indexOf('{'), b = json.lastIndexOf('}');
+            if (a < 0 || b <= a) throw new IOException("réponse illisible de Gemini");
+            JSONObject o = new JSONObject(json.substring(a, b + 1));
+            items = o.optJSONArray("lines");
+            language = o.optString("language", "");
+            if (items == null) items = new JSONArray();
+        }
+        noteLanguage(language, items.length());
+        java.util.List<long[]> times = new java.util.ArrayList<>();
+        java.util.List<String> texts = new java.util.ArrayList<>();
+        for (int i = 0; i < items.length(); i++) {
+            JSONObject o = items.optJSONObject(i);
+            if (o == null) continue;
+            String t = o.optString("t", "").trim();
+            double s = seconds(o.opt("s"));
+            double e = seconds(o.opt("e"));
+            if (t.isEmpty() || s < 0 || s > CHUNK_MS / 1000.0 + 5) continue;
+            if (e <= s) e = s + Math.min(6, 1 + t.length() / 15.0);
+            e = Math.min(e, s + 10);
+            times.add(new long[]{offsetMs + Math.round(s * 1000), offsetMs + Math.round(e * 1000)});
+            texts.add(t);
+        }
+        JSONArray out = new JSONArray();
+        for (int i = 0; i < times.size(); i++) {
+            out.put(new JSONObject().put("s", times.get(i)[0]).put("e", times.get(i)[1]).put("t", texts.get(i)));
+        }
+        return out;
+    }
+
+    /** Secondes depuis une valeur JSON : 12.5, "12.5", "0:12.5" ou "00:00:12,5". */
+    private static double seconds(Object v) {
+        if (v instanceof Number) return ((Number) v).doubleValue();
+        if (v == null) return -1;
+        String str = v.toString().trim().replace(',', '.');
+        try {
+            double total = 0;
+            for (String part : str.split(":")) total = total * 60 + Double.parseDouble(part);
+            return total;
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+    }
+
+    /** Compte les morceaux en français (pour le réglage automatique). */
+    private void noteLanguage(String language, int lineCount) {
+        if (lineCount < 4) return;
+        String l = language == null ? "" : language.trim().toLowerCase(Locale.ROOT);
+        if (l.isEmpty()) return;
+        if (l.startsWith("fr")) frenchChunks++;
+        else otherChunks++;
+    }
+
+    // ---- Whisper / Voxtral + traduction (Groq, Mistral, OpenAI, OpenRouter)
+
+    /** Transcription avec les horaires de chaque phrase (format verbose_json de Whisper). */
+    private String transcribe(String key, String model, AiKeys.Provider p, byte[] wav) throws Exception {
         String boundary = "----NovaStream" + System.nanoTime();
         ByteArrayOutputStream body = new ByteArrayOutputStream();
-        field(body, boundary, "model", "whisper-1");
-        field(body, boundary, "response_format", "verbose_json");
+        field(body, boundary, "model", model);
+        if (p == AiKeys.MISTRAL) field(body, boundary, "timestamp_granularities", "segment");
+        else field(body, boundary, "response_format", "verbose_json");
         body.write(("--" + boundary + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"son.wav\"\r\n"
                 + "Content-Type: audio/wav\r\n\r\n").getBytes(StandardCharsets.UTF_8));
         body.write(wav);
         body.write(("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8));
-        return new JSONObject(post("https://api.openai.com/v1/audio/transcriptions",
-                "multipart/form-data; boundary=" + boundary, body.toByteArray()));
+        Map<String, String> headers = new HashMap<>();
+        headers.put("Authorization", "Bearer " + key);
+        return post(p.base + "/audio/transcriptions", "multipart/form-data; boundary=" + boundary, body.toByteArray(), headers);
     }
 
     private static void field(ByteArrayOutputStream body, String boundary, String name, String value) throws IOException {
@@ -503,7 +810,33 @@ final class Dubber {
                 .getBytes(StandardCharsets.UTF_8));
     }
 
-    /** Traduit les phrases en sous-titres français. Renvoie [{s, e, t}] en ms absolues. */
+    private String openAiChat(String key, String model, AiKeys.Provider p, String system, String user) throws Exception {
+        JSONObject request = new JSONObject()
+                .put("model", model)
+                .put("temperature", 0.2)
+                .put("messages", new JSONArray()
+                        .put(new JSONObject().put("role", "system").put("content", system))
+                        .put(new JSONObject().put("role", "user").put("content", user)));
+        // Le routeur gratuit d'OpenRouter choisit un modèle qui ne sait pas toujours forcer le JSON.
+        if (p != AiKeys.OPENROUTER) request.put("response_format", new JSONObject().put("type", "json_object"));
+        if (p.reasoning != null) request.put("reasoning_effort", p.reasoning);
+        Map<String, String> headers = new HashMap<>();
+        headers.put("Authorization", "Bearer " + key);
+        JSONObject res;
+        try {
+            res = new JSONObject(post(p.base + "/chat/completions", "application/json",
+                    request.toString().getBytes(StandardCharsets.UTF_8), headers));
+        } catch (KeyException e) {
+            throw e;
+        } catch (IOException e) {
+            // JSON mal formé renvoyé par le modèle : ces répliques seront retentées une fois.
+            if (String.valueOf(e.getMessage()).toLowerCase(Locale.ROOT).contains("json")) return "{}";
+            throw e;
+        }
+        return res.getJSONArray("choices").getJSONObject(0).getJSONObject("message").optString("content", "{}");
+    }
+
+    /** Traduit les phrases transcrites en sous-titres français. Renvoie [{s, e, t}] en ms absolues. */
     private JSONArray translate(JSONObject transcript, long offsetMs) throws Exception {
         JSONArray segments = transcript.optJSONArray("segments");
         JSONArray out = new JSONArray();
@@ -518,7 +851,9 @@ final class Dubber {
             kept.add(s);
         }
         if (kept.isEmpty()) return out;
-        boolean french = "french".equalsIgnoreCase(transcript.optString("language"));
+        String language = transcript.optString("language", "").toLowerCase(Locale.ROOT);
+        boolean french = language.startsWith("fr");
+        noteLanguage(french ? "fr" : language.isEmpty() ? "autre" : language, kept.size());
         String[] fr = new String[kept.size()];
         if (!french) {
             for (int from = 0; from < kept.size(); from += 40) {
@@ -549,21 +884,16 @@ final class Dubber {
             if (fr[i] == null) input.put(new JSONObject().put("i", i).put("t", kept.get(i).optString("text", "").trim()));
         }
         if (input.length() == 0) return;
-        JSONObject request = new JSONObject()
-                .put("model", "gpt-4o-mini")
-                .put("temperature", 0.2)
-                .put("response_format", new JSONObject().put("type", "json_object"))
-                .put("messages", new JSONArray()
-                        .put(new JSONObject().put("role", "system").put("content",
-                                "Tu es sous-titreur professionnel. Traduis chaque réplique de film en français naturel et concis, "
-                                        + "en gardant le sens et le ton, tutoiement/vouvoiement cohérents. Les répliques se suivent : "
-                                        + "sers-toi du contexte. Réponds uniquement en JSON : {\"lines\": [{\"i\": numéro, \"t\": \"traduction\"}]} "
-                                        + "avec une entrée pour chaque numéro reçu."))
-                        .put(new JSONObject().put("role", "user").put("content", input.toString())));
-        JSONObject res = new JSONObject(post("https://api.openai.com/v1/chat/completions", "application/json",
-                request.toString().getBytes(StandardCharsets.UTF_8)));
-        String content = res.getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content");
-        JSONArray lines = new JSONObject(content).optJSONArray("lines");
+        String content = chat(TRANSLATOR, input.toString());
+        // Certains modèles entourent le JSON de texte : on garde ce qui est entre la première et la dernière accolade.
+        int a = content.indexOf('{'), b = content.lastIndexOf('}');
+        if (a < 0 || b <= a) return;
+        JSONArray lines;
+        try {
+            lines = new JSONObject(content.substring(a, b + 1)).optJSONArray("lines");
+        } catch (JSONException e) {
+            return;
+        }
         if (lines == null) return;
         for (int k = 0; k < lines.length(); k++) {
             JSONObject o = lines.optJSONObject(k);
@@ -574,13 +904,13 @@ final class Dubber {
         }
     }
 
-    private String post(String address, String contentType, byte[] body) throws Exception {
+    private String post(String address, String contentType, byte[] body, Map<String, String> headers) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(address).openConnection();
         c.setConnectTimeout(20_000);
         c.setReadTimeout(180_000);
         c.setDoOutput(true);
         c.setRequestMethod("POST");
-        c.setRequestProperty("Authorization", "Bearer " + key(ctx));
+        for (Map.Entry<String, String> h : headers.entrySet()) c.setRequestProperty(h.getKey(), h.getValue());
         c.setRequestProperty("Content-Type", contentType);
         c.setFixedLengthStreamingMode(body.length);
         try (OutputStream os = c.getOutputStream()) {
@@ -589,19 +919,40 @@ final class Dubber {
         int code = c.getResponseCode();
         InputStream in = code >= 400 ? c.getErrorStream() : c.getInputStream();
         String text = in == null ? "" : readAll(in);
+        String retry = c.getHeaderField("retry-after");
         c.disconnect();
-        if (code == 401) throw new FatalException("Clé OpenAI refusée : vérifiez-la dans Paramètres › Sous-titres français (IA).");
-        if (code == 429) throw new FatalException("Crédit OpenAI épuisé ou limite atteinte (platform.openai.com › Billing).");
-        if (code >= 400) {
-            String message = "erreur " + code;
-            try {
-                message = new JSONObject(text).getJSONObject("error").getString("message");
-            } catch (JSONException ignored) {
-                // Réponse sans détail.
-            }
-            throw new IOException(message);
+        if (code < 400) return text;
+        String lower = text.toLowerCase(Locale.ROOT);
+        // Clé refusée (Gemini répond 400 « API key not valid »).
+        if (code == 401 || code == 403 || (code == 400 && lower.contains("api key"))) {
+            throw new KeyException(401, 0, "clé refusée");
         }
-        return text;
+        if (code == 404) throw new KeyException(404, 0, "modèle indisponible");
+        if (code == 429 || code == 503 || code == 529) {
+            long ms = code == 429 ? 60_000 : 30_000;
+            try {
+                if (retry != null) ms = (long) (Double.parseDouble(retry.trim()) * 1000);
+            } catch (NumberFormatException ignored) {
+                // Date HTTP ou valeur inconnue.
+            }
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile("\"retryDelay\"\\s*:\\s*\"(\\d+)").matcher(text);
+            if (m.find()) ms = Long.parseLong(m.group(1)) * 1000;
+            // Quota du jour épuisé, ou crédit OpenAI à zéro : inutile de réessayer avant longtemps.
+            if (lower.contains("perday") || lower.contains("per day") || lower.contains("insufficient_quota")) {
+                ms = Math.max(ms, 3_600_000L);
+            }
+            throw new KeyException(429, ms, "limite atteinte");
+        }
+        String message = "erreur " + code;
+        try {
+            JSONObject err = new JSONObject(text);
+            Object e = err.opt("error");
+            if (e instanceof JSONObject) message = ((JSONObject) e).optString("message", message);
+            else if (err.has("message")) message = err.optString("message", message);
+        } catch (JSONException ignored) {
+            // Réponse sans détail.
+        }
+        throw new IOException(message);
     }
 
     // ---------------------------------------------------------------- Cache

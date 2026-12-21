@@ -30,6 +30,21 @@ jobs:
         with:
           gradle-version: "8.9"
 
+      # Clés IA des sous-titres français : secret du dépôt NS_AI_KEYS (jamais dans le code), brouillé dans l'APK.
+      - name: Intégrer les clés IA
+        env:
+          NS_AI_KEYS: ${{ secrets.NS_AI_KEYS }}
+        run: |
+          if [ -n "$NS_AI_KEYS" ]; then
+          python3 - <<'EOF'
+          import base64, os
+          raw = os.environ["NS_AI_KEYS"].encode()
+          mask = "NaoStream·sous-titres".encode()
+          data = bytes(b ^ mask[i % len(mask)] for i, b in enumerate(raw))
+          open("app/src/main/assets/ia.bin", "wb").write(base64.b64encode(data))
+          EOF
+          fi
+
       - name: Compiler
         run: gradle :app:assembleRelease --no-daemon --stacktrace
 

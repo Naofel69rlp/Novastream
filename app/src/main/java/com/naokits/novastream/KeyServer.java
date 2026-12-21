@@ -16,7 +16,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 
 /**
- * Petite page web, sur le Wi-Fi de la maison, pour coller la clé OpenAI depuis un téléphone au lieu de la taper
+ * Petite page web, sur le Wi-Fi de la maison, pour coller les clés IA depuis un téléphone au lieu de la taper
  * à la télécommande. Ouverte seulement quand l'écran de la clé est affiché, fermée au bout de 10 minutes.
  */
 final class KeyServer {
@@ -96,27 +96,32 @@ final class KeyServer {
                 read += n;
             }
             String form = new String(body, 0, read, StandardCharsets.UTF_8);
-            String key = "";
+            String keys = "";
             for (String part : form.split("&")) {
-                if (part.startsWith("key=")) key = URLDecoder.decode(part.substring(4), "UTF-8").trim();
+                if (part.startsWith("key=")) keys = URLDecoder.decode(part.substring(4), "UTF-8").trim();
             }
-            if (key.startsWith("sk-")) {
-                Dubber.saveKey(ctx, key);
-                message = "✅ Clé enregistrée sur la TV. Vous pouvez fermer cette page.";
+            int added = AiKeys.add(ctx, keys);
+            int total = AiKeys.all(ctx).size();
+            if (added > 0) {
+                message = "✅ " + added + (added > 1 ? " clés ajoutées" : " clé ajoutée") + " sur la TV (" + total
+                        + " en tout). Vous pouvez en coller d'autres ou fermer cette page.";
+            } else if (added == 0) {
+                message = "Cette clé est déjà enregistrée sur la TV (" + total + " en tout).";
             } else {
-                message = "❌ Ce n'est pas une clé OpenAI (elle commence par « sk- »).";
+                message = "❌ Aucune clé reconnue (Gemini « AIza »/« AQ. », Groq « gsk_ », Mistral « mstrl_ », OpenRouter « sk-or- », OpenAI « sk- »).";
             }
         }
         String html = "<!doctype html><html lang=fr><head><meta charset=utf-8>"
                 + "<meta name=viewport content='width=device-width,initial-scale=1'><title>NaoStream</title>"
                 + "<style>body{font-family:system-ui,sans-serif;background:#09090b;color:#fff;padding:24px;max-width:520px;margin:auto}"
-                + "input,button{width:100%;box-sizing:border-box;font-size:17px;padding:14px;border-radius:12px;border:1px solid #333;margin-top:12px}"
-                + "input{background:#16161f;color:#fff}button{background:#3b82f6;color:#fff;border:0;font-weight:700}"
+                + "input,textarea,button{width:100%;box-sizing:border-box;font-size:17px;padding:14px;border-radius:12px;border:1px solid #333;margin-top:12px}"
+                + "input,textarea{background:#16161f;color:#fff}button{background:#3b82f6;color:#fff;border:0;font-weight:700}"
                 + "p{color:#a1a1aa;line-height:1.5}.m{color:#fff;font-weight:700}</style></head><body>"
                 + "<h2>NaoStream · Sous-titres français (IA)</h2>"
                 + (message != null ? "<p class=m>" + message + "</p>" : "")
-                + "<p>Collez votre clé OpenAI (elle commence par « sk- »). Elle est envoyée directement à la TV, sur votre Wi-Fi.</p>"
-                + "<form method=post><input name=key placeholder='sk-…' autocomplete=off autocapitalize=off>"
+                + "<p>Collez une ou plusieurs clés IA (une par ligne) : Gemini, Groq, Mistral, OpenRouter ou OpenAI. "
+                + "Elles s'ajoutent aux clés intégrées à l'appli et sont envoyées directement à la TV, sur votre Wi-Fi.</p>"
+                + "<form method=post><textarea name=key rows=5 placeholder='Clés IA…' autocomplete=off autocapitalize=off></textarea>"
                 + "<button>Envoyer à la TV</button></form></body></html>";
         byte[] bytes = html.getBytes(StandardCharsets.UTF_8);
         OutputStream out = c.getOutputStream();

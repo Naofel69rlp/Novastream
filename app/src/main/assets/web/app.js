@@ -1963,19 +1963,48 @@
     voiceKey: function () {
       var A = window.Android;
       var status = h("p", { class: "dl-intro" });
-      var input = h("input", { class: "input f", type: "password", placeholder: "sk-…", "data-autofocus": true,
+      var listBox = h("div", { class: "key-list" });
+      var input = h("input", { class: "input f", type: "password", placeholder: "Clé IA…", "data-autofocus": true,
         "data-key": "key-input", autocomplete: "off", autocapitalize: "off", spellcheck: "false", "data-enter": "saveKey" });
+      var shown = "";
+      function keys() {
+        try { return A.aiKeys ? JSON.parse(A.aiKeys()) : []; } catch (e) { return []; }
+      }
       function paint() {
-        status.textContent = A.hasOpenAiKey() ? "✅ Une clé est enregistrée sur cet appareil." : "Aucune clé enregistrée pour l'instant.";
+        var list = keys();
+        var sig = JSON.stringify(list);
+        var builtIn = list.filter(function (k) { return k.index < 0; }).length;
+        status.textContent = list.length
+          ? "✅ " + list.length + (list.length > 1 ? " clés IA" : " clé IA") + (builtIn ? " (dont " + builtIn + " intégrée" + (builtIn > 1 ? "s" : "") + " à l'appli)" : "") + "."
+          : "Aucune clé IA pour l'instant.";
+        if (sig === shown) return;
+        shown = sig;
+        listBox.textContent = "";
+        list.forEach(function (k, i) {
+          var state = k.state === "limit" ? "limite atteinte, revient seule" : k.state === "refused" ? "refusée" : "prête";
+          if (k.index < 0) {
+            listBox.appendChild(h("div", { class: "setting" },
+              h("span", { text: k.provider + "  · " + k.label + "  · " + state }), h("span", { text: "" })));
+            return;
+          }
+          listBox.appendChild(h("button", { class: "setting f", "data-key": "key-del-" + i, onclick: function () {
+            if (A.removeAiKey) A.removeAiKey(k.index);
+            S.version++;
+            paint();
+            toast("Clé retirée");
+          } },
+            h("span", { text: k.provider + "  " + k.label + "  · " + state }),
+            h("span", { text: "Retirer ›", style: "color:#fca5a5" })));
+        });
       }
       function save() {
         var k = str(input.value);
-        if (k.indexOf("sk-") !== 0) { toast("Une clé OpenAI commence par « sk- »."); return; }
-        A.setOpenAiKey(k);
+        var added = A.setOpenAiKey(k);
+        if (added < 0 || !k) { toast("Clé non reconnue (Gemini, Groq, Mistral, OpenRouter ou OpenAI)."); return; }
         S.version++;
         input.value = "";
         paint();
-        toast("Clé enregistrée");
+        toast(added > 0 ? "Clé ajoutée" : "Clé déjà enregistrée");
       }
       enterHooks.saveKey = save;
       var url = A.startKeyPage ? A.startKeyPage() : "";
@@ -1984,18 +2013,19 @@
         paint();
       }, 2000);
       paint();
-      return h("div", { class: "page" }, h("h1", { class: "page-title display", text: "Clé OpenAI" }),
+      return h("div", { class: "page" }, h("h1", { class: "page-title display", text: "Clés IA (sous-titres)" }),
         h("div", { class: "settings" },
           status,
           url ? h("div", { class: "setting key-phone" },
             h("span", null, h("b", { text: "Le plus simple : depuis votre téléphone" }), h("br"),
-              "Sur le même Wi-Fi, ouvrez cette adresse et collez la clé :"),
+              "Sur le même Wi-Fi, ouvrez cette adresse et collez une ou plusieurs clés :"),
             h("span", { class: "key-url", text: url })) : null,
-          h("p", { class: "muted settings-note", text: "Ou tapez-la ici :" }),
-          h("div", { class: "search-bar" }, input, h("button", { class: "btn f", "data-key": "key-save", onclick: save }, "Enregistrer")),
-          h("button", { class: "setting f", "data-key": "key-clear", onclick: function () { A.setOpenAiKey(""); S.version++; paint(); toast("Clé effacée"); } },
-            h("span", { text: "Effacer la clé", style: "color:#fca5a5" }), h("span", { text: "›" })),
-          h("p", { class: "muted settings-note", text: "Pour obtenir une clé : platform.openai.com › API keys › Create new secret key, puis ajoutez quelques euros de crédit dans Billing." })));
+          h("p", { class: "muted settings-note", text: "Ou tapez-en une ici :" }),
+          h("div", { class: "search-bar" }, input, h("button", { class: "btn f", "data-key": "key-save", onclick: save }, "Ajouter")),
+          listBox,
+          h("button", { class: "setting f", "data-key": "key-clear", onclick: function () { A.setOpenAiKey(""); S.version++; paint(); toast("Clés effacées"); } },
+            h("span", { text: "Effacer les clés ajoutées ici", style: "color:#fca5a5" }), h("span", { text: "›" })),
+          h("p", { class: "muted settings-note", text: "Clés reconnues : Gemini (aistudio.google.com, « AIza… » ou « AQ. »), Groq (« gsk_… »), Mistral (« mstrl_… »), OpenRouter (« sk-or-… »), OpenAI (« sk-… », payante, en dernier recours). Quand une clé atteint sa limite gratuite, l'appli passe à la suivante, et elle revient d'elle-même plus tard." })));
     },
 
     favorites: function () {
@@ -2152,10 +2182,10 @@
           window.Android && window.Android.hasOpenAiKey ? [
             h("h2", { class: "settings-head", text: "Sous-titres français (IA)" }),
             h("button", { class: "setting f", "data-key": "set-openai", onclick: function () { go("voiceKey"); } },
-              h("span", { text: "Clé OpenAI" }),
-              h("span", { text: (window.Android.hasOpenAiKey() ? "Enregistrée ✓" : "À ajouter") + "  ›" })),
+              h("span", { text: "Clés IA" }),
+              h("span", { text: (window.Android.hasOpenAiKey() ? "Enregistrées ✓" : "À ajouter") + "  ›" })),
             toggle("Sous-titres français IA sur tous les films et séries", "dubAuto"),
-            h("p", { class: "muted settings-note", text: "Les films sans version française sont traduits par OpenAI et affichés en sous-titres français, calés sur les répliques. Tout le film est préparé en continu (cercle de progression à l’écran). Environ 0,70 € pour un film de 2 h, payé sur votre compte OpenAI (le son du film y est envoyé). Pendant une vidéo : bouton « Langue · Sous-titres · Format » › Sous-titres français (IA)." })
+            h("p", { class: "muted settings-note", text: "Les films sans version française sont traduits par IA et affichés en sous-titres français (pas de voix), calés sur les répliques. Tout le film est préparé avant de démarrer (cercle de progression à l’écran, quelques minutes pour un film de 2 h), puis il se lit sans interruption ; revoir un film est immédiat. Gratuit avec les clés IA intégrées (le son du film leur est envoyé). Les films déjà en français démarrent tout de suite. Pendant une vidéo : bouton « Langue · Sous-titres · Format » › Sous-titres français (IA)." })
           ] : null,
           h("h2", { class: "settings-head", text: "Sons" }),
           toggle("Musique d'ambiance", "music", Sound.update),

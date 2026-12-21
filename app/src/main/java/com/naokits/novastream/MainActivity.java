@@ -399,15 +399,31 @@ public class MainActivity extends Activity {
             return Downloads.freeSpace(MainActivity.this);
         }
 
-        /** Clé OpenAI de la voix française (gardée dans l'appli, jamais renvoyée à l'interface). */
+        /** Clés IA des sous-titres français (gardées dans l'appli, jamais renvoyées en entier à l'interface). */
         @JavascriptInterface
         public boolean hasOpenAiKey() {
-            return !Dubber.key(MainActivity.this).isEmpty();
+            return AiKeys.any(MainActivity.this);
+        }
+
+        /** Ajoute une ou plusieurs clés ; une valeur vide efface tout. Renvoie le nombre de clés nouvelles (-1 : aucune clé). */
+        @JavascriptInterface
+        public int setOpenAiKey(String key) {
+            if (key == null || key.trim().isEmpty()) {
+                AiKeys.clear(MainActivity.this);
+                return 0;
+            }
+            return AiKeys.add(MainActivity.this, key);
+        }
+
+        /** [{provider, label, state}] : label = début et fin de la clé seulement. */
+        @JavascriptInterface
+        public String aiKeys() {
+            return AiKeys.describe(MainActivity.this);
         }
 
         @JavascriptInterface
-        public void setOpenAiKey(String key) {
-            Dubber.saveKey(MainActivity.this, key);
+        public void removeAiKey(int index) {
+            AiKeys.remove(MainActivity.this, index);
         }
 
         /** Page web locale pour coller la clé depuis un téléphone ; renvoie son adresse. */
