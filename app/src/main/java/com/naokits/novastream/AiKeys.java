@@ -55,11 +55,12 @@ final class AiKeys {
         }
     }
 
-    // Gemini « flash-lite » : rapide, gratuit (environ 500 demandes par jour), écoute et traduit en un seul appel.
+    // Gemini « flash-lite » : rapide, gratuit (environ 500 demandes par jour et par modèle), écoute et traduit en un
+    // seul appel. 3.5 d'abord : c'est celui qui va le plus sûrement jusqu'au bout d'un morceau de 3 minutes.
     static final Provider GEMINI = new Provider("Gemini", "https://generativelanguage.googleapis.com/v1beta",
-            new String[]{"gemini-flash-lite-latest", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-2.5-flash-lite"},
+            new String[]{"gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-flash-lite-latest"},
             null,
-            new String[]{"gemini-flash-lite-latest", "gemini-3.1-flash-lite", "gemini-2.5-flash-lite"}, null);
+            new String[]{"gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-flash-lite-latest"}, null);
     static final Provider GROQ = new Provider("Groq", "https://api.groq.com/openai/v1", null,
             "whisper-large-v3-turbo", new String[]{"openai/gpt-oss-120b"}, "low");
     static final Provider MISTRAL = new Provider("Mistral", "https://api.mistral.ai/v1", null,
@@ -250,7 +251,12 @@ final class AiKeys {
      * Clé + modèle libres pour ce type d'appel, dans l'ordre des fournisseurs (gratuits d'abord). Les clés d'un même
      * fournisseur servent chacune à leur tour, pour répartir les limites gratuites.
      */
-    static synchronized Pick pick(Context ctx, String kind) {
+    static Pick pick(Context ctx, String kind) {
+        return pick(ctx, kind, null);
+    }
+
+    /** Comme pick(ctx, kind), sans le modèle « exclude » (pour demander un deuxième avis à un autre modèle). */
+    static synchronized Pick pick(Context ctx, String kind, String exclude) {
         List<String> keys = all(ctx);
         long now = System.currentTimeMillis();
         long soonest = Long.MAX_VALUE;
@@ -264,6 +270,7 @@ final class AiKeys {
             for (int i = 0; i < mineFor.size(); i++) {
                 String k = mineFor.get((turn + i) % mineFor.size());
                 for (String m : models) {
+                    if (m.equals(exclude)) continue;
                     Long until = blockedUntil.get(k + "|" + m);
                     if (until != null && until > now) {
                         soonest = Math.min(soonest, until);

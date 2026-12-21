@@ -189,7 +189,13 @@ final class Dubber {
             film = -1;
             if (!announcedAll) {
                 announcedAll = true;
-                listener.onInfo("Sous-titres français prêts pour tout le film.");
+                int count;
+                synchronized (lines) {
+                    count = lines.size();
+                }
+                listener.onInfo(count == 0
+                        ? "Aucune réplique trouvée : l'IA n'a entendu aucun dialogue dans ce film."
+                        : "Sous-titres français prêts : " + count + " répliques" + stats() + ".");
             }
         }
 
@@ -393,7 +399,7 @@ final class Dubber {
         long wanted = position / CHUNK_MS;
         if (wanted == working) return false;
         synchronized (lines) {
-            return !ready.contains(wanted);
+            return !ready.contains(wanted) && !pending.contains(wanted);
         }
     }
 
@@ -636,30 +642,100 @@ final class Dubber {
         sleep(Math.max(500, Math.min(wait, 2_000)));
     }
 
+    /** Morceaux traduits par fournisseur, pour le bilan affiché à la fin. */
+    private final Map<String, Integer> byProvider = new HashMap<>();
+
+    private void count(String provider) {
+        synchronized (byProvider) {
+            Integer n = byProvider.get(provider);
+            byProvider.put(provider, n == null ? 1 : n + 1);
+        }
+    }
+
+    private String stats() {
+        synchronized (byProvider) {
+            if (byProvider.isEmpty()) return "";
+            StringBuilder b = new StringBuilder(" (");
+            for (Map.Entry<String, Integer> e : byProvider.entrySet()) {
+                if (b.length() > 2) b.append(", ");
+                b.append(e.getKey()).append(" : ").append(e.getValue());
+            }
+            return b.append(" morceaux)").toString();
+        }
+    }
+
+    /** Une réplique, en secondes depuis le début de l'extrait envoyé. */
+    private static final class Line {
+        final double s, e;
+        final String t;
+
+        Line(double s, double e, String t) {
+            this.s = s;
+            this.e = e;
+            this.t = t;
+        }
+    }
+
     /**
      * Sous-titres français d'un morceau : [{s, e, t}] en ms absolues. Gemini écoute et traduit en un seul appel ;
      * sinon (pas de clé Gemini, ou toutes à leur limite) Whisper/Voxtral transcrit puis un modèle de texte traduit.
      */
     private JSONArray subtitles(byte[] wav, long offsetMs) throws Exception {
+        double length = (wav.length - 44) / (RATE * 2.0);
+        String emptyFrom = null;  // modèle Gemini qui n'a rien entendu (on demande un deuxième avis à un autre)
         while (true) {
             if (!active) throw new IOException("arrêt");
-            AiKeys.Pick audio = AiKeys.pick(ctx, AiKeys.AUDIO);
+            AiKeys.Pick audio = AiKeys.pick(ctx, AiKeys.AUDIO, emptyFrom);
             if (audio.key != null) {
                 String text = attempt(audio, (key, model, p) -> geminiAudio(key, model, wav));
-                if (text != null) {
-                    toldWait = false;
-                    return fromGemini(text, offsetMs);
+                if (text == null) continue;
+                java.util.List<Line> got = parseGemini(text);
+                if (got.isEmpty() && emptyFrom == null) {
+                    emptyFrom = audio.model;
+                    continue;
                 }
-                continue;
+                // Certains modèles s'arrêtent en cours de route : on redemande la suite du morceau (2 fois au plus).
+                for (int extra = 0; extra < 2 && !got.isEmpty(); extra++) {
+                    double last = got.get(got.size() - 1).e;
+                    if (last >= length * 0.6) break;
+                    double from = Math.max(0, last - 1);
+                    byte[] rest = wavFrom(wav, from);
+                    AiKeys.Pick more = AiKeys.pick(ctx, AiKeys.AUDIO, null);
+                    if (more.key == null) break;
+                    String next = attempt(more, (key, model, p) -> geminiAudio(key, model, rest));
+                    if (next == null) break;
+                    java.util.List<Line> tail = parseGemini(next);
+                    boolean added = false;
+                    for (Line l : tail) {
+                        if (l.s + from < last - 0.3) continue;
+                        got.add(new Line(l.s + from, l.e + from, l.t));
+                        added = true;
+                    }
+                    if (!added) break;
+                }
+                toldWait = false;
+                count("Gemini");
+                JSONArray out = new JSONArray();
+                for (Line l : got) {
+                    out.put(new JSONObject().put("s", offsetMs + Math.round(l.s * 1000))
+                            .put("e", offsetMs + Math.round(l.e * 1000)).put("t", l.t));
+                }
+                return out;
             }
-            AiKeys.Pick speech = AiKeys.pick(ctx, AiKeys.SPEECH);
+            AiKeys.Pick speech = AiKeys.pick(ctx, AiKeys.SPEECH, null);
             if (speech.key != null) {
                 String text = attempt(speech, (key, model, p) -> transcribe(key, model, p, wav));
                 if (text != null) {
                     toldWait = false;
+                    count(speech.provider.name);
                     return translate(new JSONObject(text), offsetMs);
                 }
                 continue;
+            }
+            if (emptyFrom != null) {
+                // Aucun autre modèle libre pour un deuxième avis : le morceau est vraiment sans dialogue.
+                count("Gemini");
+                return new JSONArray();
             }
             if (audio.none && speech.none) {
                 throw new FatalException("Aucune clé IA ne permet d'écouter le film (il faut une clé Gemini, Groq ou Mistral).");
@@ -667,6 +743,15 @@ final class Dubber {
             long until = Math.min(audio.none ? Long.MAX_VALUE : audio.waitUntil, speech.none ? Long.MAX_VALUE : speech.waitUntil);
             waitFor(until);
         }
+    }
+
+    /** Le son du WAV à partir de « from » secondes, dans un nouveau WAV. */
+    private static byte[] wavFrom(byte[] wav, double from) {
+        int skip = (int) Math.round(from * RATE) * 2;
+        int start = Math.min(wav.length, 44 + skip);
+        byte[] pcm = new byte[wav.length - start];
+        System.arraycopy(wav, start, pcm, 0, pcm.length);
+        return wav(pcm);
     }
 
     /** Appel de texte (traduction) avec la première clé libre. */
@@ -727,41 +812,47 @@ final class Dubber {
         return text.toString();
     }
 
-    /** Réponse de Gemini → sous-titres en ms absolues. */
-    private JSONArray fromGemini(String text, long offsetMs) throws Exception {
-        String json = text.trim();
-        JSONArray items;
-        String language = "";
-        if (json.startsWith("[")) {
-            items = new JSONArray(json.substring(0, json.lastIndexOf(']') + 1));
-        } else {
-            int a = json.indexOf('{'), b = json.lastIndexOf('}');
-            if (a < 0 || b <= a) throw new IOException("réponse illisible de Gemini");
-            JSONObject o = new JSONObject(json.substring(a, b + 1));
-            items = o.optJSONArray("lines");
-            language = o.optString("language", "");
-            if (items == null) items = new JSONArray();
-        }
-        noteLanguage(language, items.length());
-        java.util.List<long[]> times = new java.util.ArrayList<>();
-        java.util.List<String> texts = new java.util.ArrayList<>();
-        for (int i = 0; i < items.length(); i++) {
-            JSONObject o = items.optJSONObject(i);
-            if (o == null) continue;
-            String t = o.optString("t", "").trim();
-            double s = seconds(o.opt("s"));
-            double e = seconds(o.opt("e"));
-            if (t.isEmpty() || s < 0 || s > CHUNK_MS / 1000.0 + 5) continue;
+    /**
+     * Répliques de la réponse de Gemini, triées. Accepte {"lines": [...]}, [{"lines": [...]}], [{s, e, t}, ...] et
+     * même un JSON coupé : chaque réplique complète {…} trouvée est gardée.
+     */
+    private java.util.List<Line> parseGemini(String text) {
+        java.util.List<Line> out = new java.util.ArrayList<>();
+        java.util.regex.Matcher lang = java.util.regex.Pattern.compile("\"language\"\\s*:\\s*\"([^\"]*)\"").matcher(text);
+        String language = lang.find() ? lang.group(1) : "";
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\{[^{}]*\\}").matcher(text);
+        while (m.find()) {
+            JSONObject o;
+            try {
+                o = new JSONObject(m.group());
+            } catch (JSONException e) {
+                continue;
+            }
+            String t = first(o, "t", "text", "fr", "translation", "traduction").trim();
+            double s = seconds(o.opt(o.has("s") ? "s" : o.has("start") ? "start" : "begin"));
+            double e = seconds(o.opt(o.has("e") ? "e" : "end"));
+            if (t.isEmpty() || s < 0) continue;
+            // Horaires en millisecondes par erreur.
+            if (s > CHUNK_MS / 1000.0 + 5 && s < CHUNK_MS + 5000) {
+                s /= 1000;
+                e /= 1000;
+            }
+            if (s > CHUNK_MS / 1000.0 + 5) continue;
             if (e <= s) e = s + Math.min(6, 1 + t.length() / 15.0);
             e = Math.min(e, s + 10);
-            times.add(new long[]{offsetMs + Math.round(s * 1000), offsetMs + Math.round(e * 1000)});
-            texts.add(t);
+            out.add(new Line(s, e, t));
         }
-        JSONArray out = new JSONArray();
-        for (int i = 0; i < times.size(); i++) {
-            out.put(new JSONObject().put("s", times.get(i)[0]).put("e", times.get(i)[1]).put("t", texts.get(i)));
-        }
+        java.util.Collections.sort(out, (x, y) -> Double.compare(x.s, y.s));
+        noteLanguage(language, out.size());
         return out;
+    }
+
+    private static String first(JSONObject o, String... names) {
+        for (String n : names) {
+            String v = o.optString(n, "");
+            if (!v.isEmpty()) return v;
+        }
+        return "";
     }
 
     /** Secondes depuis une valeur JSON : 12.5, "12.5", "0:12.5" ou "00:00:12,5". */
@@ -802,7 +893,19 @@ final class Dubber {
         body.write(("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8));
         Map<String, String> headers = new HashMap<>();
         headers.put("Authorization", "Bearer " + key);
-        return post(p.base + "/audio/transcriptions", "multipart/form-data; boundary=" + boundary, body.toByteArray(), headers);
+        String res = post(p.base + "/audio/transcriptions", "multipart/form-data; boundary=" + boundary, body.toByteArray(), headers);
+        JSONObject json = new JSONObject(res);
+        JSONArray segments = json.optJSONArray("segments");
+        boolean timed = false;
+        if (segments != null) {
+            for (int i = 0; i < segments.length() && !timed; i++) {
+                JSONObject seg = segments.optJSONObject(i);
+                timed = seg != null && seg.has("start") && seg.optString("text", "").trim().length() > 0;
+            }
+        }
+        // Du texte mais pas d'horaires : ce service ne convient pas, on le met de côté pour la journée.
+        if (!timed && json.optString("text", "").trim().length() > 20) throw new KeyException(404, 0, "pas d'horaires");
+        return res;
     }
 
     private static void field(ByteArrayOutputStream body, String boundary, String name, String value) throws IOException {
@@ -959,7 +1062,7 @@ final class Dubber {
 
     private File cacheFile(long chunk) throws Exception {
         MessageDigest md = MessageDigest.getInstance("SHA-1");
-        byte[] d = md.digest(("v3|" + url + "|" + audioLang).getBytes(StandardCharsets.UTF_8));
+        byte[] d = md.digest(("v4|" + url + "|" + audioLang).getBytes(StandardCharsets.UTF_8));
         StringBuilder hex = new StringBuilder();
         for (int i = 0; i < 8; i++) hex.append(String.format(Locale.ROOT, "%02x", d[i]));
         File dir = new File(ctx.getCacheDir(), "voix-fr");
