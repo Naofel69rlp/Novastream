@@ -30,7 +30,8 @@ jobs:
         with:
           gradle-version: "8.9"
 
-      # Clés IA des sous-titres français : secret du dépôt NS_AI_KEYS (jamais dans le code), brouillé dans l'APK.
+      # Clés IA des sous-titres français : déjà brouillées dans app/src/main/assets/ia.bin (choix du propriétaire).
+      # Si un secret NS_AI_KEYS est ajouté un jour au dépôt, il remplace ce fichier.
       - name: Intégrer les clés IA
         env:
           NS_AI_KEYS: ${{ secrets.NS_AI_KEYS }}
